@@ -3,6 +3,8 @@ import 'dart:math';
 
 import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
+import 'package:iwms_citizen_app/core/permissions/feature_access.dart';
+import 'package:iwms_citizen_app/core/permissions/app_screens.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:flutter_map/flutter_map.dart';
 import 'package:animations/animations.dart';
@@ -138,6 +140,31 @@ class _TripPlannedStop {
 /// turn-by-turn navigation view; the centre Scan FAB owns collection.
 /// (Assignments folded into Home — trip history opens from a quick action.)
 enum _DriverTab { home, map, attendance, profile }
+
+/// The app screen that unlocks each driver tab, or null when the tab is
+/// always available. The nav bar deliberately keeps all four slots:
+/// [CaptainNavBar] is a fixed layout — two tabs either side of the Scan
+/// button — and asserts on that count, so a missing grant hides the tab's
+/// *body* (see _buildTab), never the slot.
+const Map<_DriverTab, String?> _driverTabScreens = {
+  _DriverTab.home: AppScreens.driverTrips,
+  _DriverTab.map: AppScreens.driverTrips,
+  _DriverTab.attendance: AppScreens.driverAttendance,
+  _DriverTab.profile: null,
+};
+
+String _driverTabLabel(_DriverTab tab) {
+  switch (tab) {
+    case _DriverTab.home:
+      return AppCopy.driverTabHome;
+    case _DriverTab.map:
+      return AppCopy.driverTabMap;
+    case _DriverTab.attendance:
+      return AppCopy.driverTabAttendance;
+    case _DriverTab.profile:
+      return AppCopy.driverTabProfile;
+  }
+}
 
 class DriverHomePage extends StatefulWidget {
   const DriverHomePage({super.key});
@@ -862,6 +889,11 @@ class _DriverHomePageState extends State<DriverHomePage> {
 
   Widget _buildTab(_DriverTab tab, LatLng driverLocation, String nameFromState,
       String empIdFromState, VehicleModel? vehicle) {
+    final requiredScreen = _driverTabScreens[tab];
+    if (requiredScreen != null && !context.canSeeScreen(requiredScreen)) {
+      return _NoAccessTab(tabLabel: _driverTabLabel(tab));
+    }
+
     switch (tab) {
       case _DriverTab.home:
         return CaptainHomeTab(
@@ -4378,6 +4410,50 @@ class _MapButton extends StatelessWidget {
           onPressed: onPressed,
           tooltip: tooltip,
         ),
+      ),
+    );
+  }
+}
+
+
+/// Shown in place of a tab's real content when the signed-in driver has not
+/// been granted the screen behind it. The nav slot itself always stays —
+/// [CaptainNavBar] is a fixed 4-slot layout — so only the body changes.
+class _NoAccessTab extends StatelessWidget {
+  const _NoAccessTab({required this.tabLabel});
+
+  final String tabLabel;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      color: DriverTheme.background,
+      alignment: Alignment.center,
+      padding: const EdgeInsets.symmetric(horizontal: 32),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(
+            Icons.lock_outline_rounded,
+            size: 40,
+            color: DriverTheme.mutedText,
+          ),
+          const SizedBox(height: 12),
+          Text(
+            "You don't have access to $tabLabel.",
+            textAlign: TextAlign.center,
+            style: TextStyle(color: DriverTheme.mutedText, fontSize: 14),
+          ),
+          const SizedBox(height: 4),
+          Text(
+            'Ask your administrator to grant it in Staff Access Configuration.',
+            textAlign: TextAlign.center,
+            style: TextStyle(
+              color: DriverTheme.mutedText.withOpacity(0.7),
+              fontSize: 12,
+            ),
+          ),
+        ],
       ),
     );
   }

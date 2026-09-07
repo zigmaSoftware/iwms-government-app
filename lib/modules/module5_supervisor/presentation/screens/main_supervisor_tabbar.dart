@@ -1,4 +1,6 @@
 import 'package:flutter/material.dart';
+import 'package:iwms_citizen_app/core/permissions/feature_access.dart';
+import 'package:iwms_citizen_app/core/permissions/app_screens.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 
 import 'package:iwms_citizen_app/core/di.dart';
@@ -57,6 +59,17 @@ class _SupervisorShellState extends State<_SupervisorShell> {
     SupervisorNavTab.attendance,
     SupervisorNavTab.profile,
   ];
+
+  /// The app screen that unlocks each slot, or null when the slot is always
+  /// available. The slot list above deliberately stays a fixed four:
+  /// [SupervisorAnimatedNavBar] asserts on that count, so gating is applied to
+  /// the tab's body in [_buildTab] instead of by removing a slot.
+  static const _tabScreens = <SupervisorNavTab, String?>{
+    SupervisorNavTab.dashboard: AppScreens.supervisorDashboard,
+    SupervisorNavTab.trips: AppScreens.supervisorTrips,
+    SupervisorNavTab.attendance: AppScreens.supervisorAttendance,
+    SupervisorNavTab.profile: null,
+  };
 
   late SupervisorNavTab _activeTab = widget.initialTab;
 
@@ -260,6 +273,11 @@ class _SupervisorShellState extends State<_SupervisorShell> {
 
   Widget _buildTab(String name) {
     final empId = _identityEmpId();
+    final requiredScreen = _tabScreens[_activeTab];
+    if (requiredScreen != null && !context.canSeeScreen(requiredScreen)) {
+      return _NoAccessTab(tabLabel: _labelFor(_activeTab));
+    }
+
     switch (_activeTab) {
       case SupervisorNavTab.dashboard:
         return SupervisorHomePage(
@@ -281,5 +299,62 @@ class _SupervisorShellState extends State<_SupervisorShell> {
           onLogout: _logout,
         );
     }
+  }
+
+  String _labelFor(SupervisorNavTab tab) {
+    switch (tab) {
+      case SupervisorNavTab.dashboard:
+        return 'Dashboard';
+      case SupervisorNavTab.trips:
+        return 'Trips';
+      case SupervisorNavTab.attendance:
+        return 'Attendance';
+      case SupervisorNavTab.profile:
+        return 'Profile';
+    }
+  }
+}
+
+/// Shown in place of a tab's real content when the signed-in supervisor has
+/// not been granted the screen behind it. The nav slot itself always stays —
+/// [SupervisorAnimatedNavBar] is a fixed 4-slot layout — so only the body
+/// changes.
+class _NoAccessTab extends StatelessWidget {
+  const _NoAccessTab({required this.tabLabel});
+
+  final String tabLabel;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      color: SupervisorTheme.background,
+      alignment: Alignment.center,
+      padding: const EdgeInsets.symmetric(horizontal: 32),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(
+            Icons.lock_outline_rounded,
+            size: 40,
+            color: SupervisorTheme.mutedText,
+          ),
+          const SizedBox(height: 12),
+          Text(
+            "You don't have access to $tabLabel.",
+            textAlign: TextAlign.center,
+            style: TextStyle(color: SupervisorTheme.mutedText, fontSize: 14),
+          ),
+          const SizedBox(height: 4),
+          Text(
+            'Ask your administrator to grant it in Staff Access Configuration.',
+            textAlign: TextAlign.center,
+            style: TextStyle(
+              color: SupervisorTheme.mutedText.withOpacity(0.7),
+              fontSize: 12,
+            ),
+          ),
+        ],
+      ),
+    );
   }
 }

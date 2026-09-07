@@ -14,6 +14,7 @@ import 'package:iwms_citizen_app/modules/module5_supervisor/data/supervisor_mode
 import 'package:iwms_citizen_app/modules/module5_supervisor/data/supervisor_grievance_repository.dart';
 import 'package:iwms_citizen_app/modules/module5_supervisor/data/supervisor_repository.dart';
 import 'package:iwms_citizen_app/modules/module5_supervisor/presentation/screens/supervisor_history_screen.dart';
+import 'package:iwms_citizen_app/modules/module5_supervisor/presentation/screens/supervisor_retrip_requests_screen.dart';
 import 'package:iwms_citizen_app/modules/module5_supervisor/presentation/screens/supervisor_retrip_review_screen.dart';
 import 'package:iwms_citizen_app/modules/module5_supervisor/presentation/screens/supervisor_households_screen.dart';
 import 'package:iwms_citizen_app/modules/module5_supervisor/presentation/screens/supervisor_staff_attendance_screen.dart';
@@ -65,6 +66,7 @@ class _SupervisorHomePageState extends State<SupervisorHomePage> {
   int _collectionPointCount = 0;
   int _householdCount = 0;
   int _pendingBreakdownCount = 0;
+  int _pendingRetripCount = 0;
   int _unreadNotificationCount = 0;
   final StaffNotificationRepository _notificationRepo =
       StaffNotificationRepository();
@@ -77,6 +79,7 @@ class _SupervisorHomePageState extends State<SupervisorHomePage> {
     _loadGrievanceCount();
     _loadHierarchyCounts();
     _loadPendingBreakdownCount();
+    _loadPendingRetripCount();
     _loadUnreadNotificationCount();
     unawaited(PushNotificationService.instance.initAndRegister(
       registerUrl: ApiConfig.registerStaffFcmToken,
@@ -89,6 +92,15 @@ class _SupervisorHomePageState extends State<SupervisorHomePage> {
           await _breakdownRepo.fetchBreakdowns(approvalStatus: 'PENDING');
       if (!mounted) return;
       setState(() => _pendingBreakdownCount = reports.length);
+    } catch (_) {}
+  }
+
+  Future<void> _loadPendingRetripCount() async {
+    try {
+      final requests =
+          await SupervisorRepository().fetchRetripRequests(status: 'Pending');
+      if (!mounted) return;
+      setState(() => _pendingRetripCount = requests.length);
     } catch (_) {}
   }
 
@@ -208,6 +220,10 @@ class _SupervisorHomePageState extends State<SupervisorHomePage> {
         context.read<SupervisorBloc>().add(const SupervisorRefreshRequested());
         await _loadGrievanceCount();
         await _loadHierarchyCounts();
+        // Without this the Re-Trips badge would keep showing the count from
+        // first mount — a supervisor pulling to refresh after deciding a
+        // request would still see it listed as pending.
+        await _loadPendingRetripCount();
       },
       child: SingleChildScrollView(
         physics: const AlwaysScrollableScrollPhysics(),
@@ -298,7 +314,7 @@ class _SupervisorHomePageState extends State<SupervisorHomePage> {
             label: 'Reports',
             selected:
                 _selectedQuickActionFilter == _QuickActionFilter.approvals,
-            badgeCount: _pendingBreakdownCount,
+            badgeCount: _pendingBreakdownCount + _pendingRetripCount,
             onTap: () => setState(() =>
                 _selectedQuickActionFilter = _QuickActionFilter.approvals),
           ),
@@ -506,6 +522,22 @@ class _SupervisorHomePageState extends State<SupervisorHomePage> {
               ),
             );
             _loadPendingBreakdownCount();
+          },
+        ),
+      ),
+      _QuickActionSpec(
+        filter: _QuickActionFilter.approvals,
+        tile: SupervisorGlassActionTile(
+          iconAsset: 'assets/icons/garbage-truck.png',
+          label: 'Re-Trips',
+          badgeLabel: _pendingRetripCount > 0 ? '$_pendingRetripCount' : null,
+          onTap: () async {
+            await Navigator.of(context).push(
+              MaterialPageRoute(
+                builder: (_) => const SupervisorRetripRequestsScreen(),
+              ),
+            );
+            _loadPendingRetripCount();
           },
         ),
       ),

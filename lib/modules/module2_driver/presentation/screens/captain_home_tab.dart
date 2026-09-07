@@ -15,6 +15,7 @@ import 'package:iwms_citizen_app/modules/module2_driver/presentation/widgets/bin
 import 'package:iwms_citizen_app/modules/module2_driver/presentation/widgets/captain_glass.dart';
 import 'package:iwms_citizen_app/modules/module2_driver/presentation/widgets/captain_nav_bar.dart';
 import 'package:iwms_citizen_app/modules/module2_driver/presentation/widgets/collection_progress_meter.dart';
+import 'package:iwms_citizen_app/modules/module2_driver/presentation/widgets/trip_completion_nudge.dart';
 import 'package:iwms_citizen_app/modules/module2_driver/presentation/widgets/trip_lifecycle_control.dart';
 import 'package:iwms_citizen_app/modules/module2_driver/presentation/widgets/waste_breakdown_window.dart';
 import 'package:iwms_citizen_app/shared/widgets/crew_avatar_stack.dart';
@@ -78,9 +79,35 @@ class _CaptainHomeTabState extends State<CaptainHomeTab> {
   double _carouselItemExtent = 0;
   bool _carouselSnapping = false;
 
+  // ── Trip-completion nudge ────────────────────────────────────────────────
+  // Whether each trip (by assignment id) was fully resolved the last time we
+  // looked — lets us fire the nudge exactly on the pending>0 -> pending==0
+  // transition, not on every rebuild (which would re-show it after every
+  // pull-to-refresh once a trip is done).
+  final Map<String, bool> _wasFullyResolved = {};
+  // Dismissed ("Not now") trips don't nag again on subsequent refreshes of
+  // the SAME resolution — but a fresh transition (e.g. a Re-Trip continuation
+  // that later finishes too) is a new id, so it isn't suppressed by this.
+  final Set<String> _nudgeDismissed = {};
+  // The one trip currently eligible for the nudge, or null. Only one at a
+  // time — a driver holding two trips that both finish back-to-back sees them
+  // one after another, not stacked.
+  String? _activeNudgeTripId;
+
+  @override
+  void initState() {
+    super.initState();
+    // Also check on first build: a trip that was ALREADY fully resolved when
+    // this tab first mounts (e.g. the driver force-closed the app mid-trip
+    // and reopened it) still genuinely needs ending — don't wait for a NEW
+    // resolution to remind them.
+    _checkForNewlyResolvedTrip(widget.trips);
+  }
+
   @override
   void didUpdateWidget(covariant CaptainHomeTab oldWidget) {
     super.didUpdateWidget(oldWidget);
+    _checkForNewlyResolvedTrip(widget.trips);
     if (widget.trips.isEmpty) return;
 
     // Re-locate the previously-selected trip by identity in the (possibly
@@ -116,6 +143,38 @@ class _CaptainHomeTabState extends State<CaptainHomeTab> {
   void dispose() {
     _carouselController.dispose();
     super.dispose();
+  }
+
+  /// Updates the "was this fully resolved last time we looked" tracker for
+  /// every trip currently on screen, and arms [_activeNudgeTripId] on the
+  /// pending>0 -> pending==0 transition.
+  ///
+  /// A trip's `isFullyResolved` state can also go from true -> false again —
+  /// a supervisor could re-open a stop, or a Re-Trip continuation replaces
+  /// this id entirely — so this always updates the tracker, not just on the
+  /// transition itself, keeping it accurate for the NEXT comparison.
+  void _checkForNewlyResolvedTrip(List<OperatorTripToday> trips) {
+    // The active nudge's trip disappeared from view (ended, or the app moved
+    // on to a continuation) — retire it so a different trip's resolution can
+    // still surface its own nudge.
+    if (_activeNudgeTripId != null &&
+        !trips.any((t) => t.assignmentUniqueId == _activeNudgeTripId)) {
+      _activeNudgeTripId = null;
+    }
+
+    for (final trip in trips) {
+      final id = trip.assignmentUniqueId;
+      final nowResolved = isFullyResolved(trip) && !trip.isClosed;
+      final wasResolved = _wasFullyResolved[id] ?? false;
+      _wasFullyResolved[id] = nowResolved;
+
+      if (nowResolved &&
+          !wasResolved &&
+          !_nudgeDismissed.contains(id) &&
+          _activeNudgeTripId == null) {
+        _activeNudgeTripId = id;
+      }
+    }
   }
 
   @override
@@ -195,12 +254,35 @@ class _CaptainHomeTabState extends State<CaptainHomeTab> {
               trip: t,
               onOpenMap: () => widget.onOpenMap(t),
             ),
+          // Shown once, right when this trip's stops all become resolved —
+          // see _checkForNewlyResolvedTrip. Sits above the Start/End control
+          // so it's the first thing the driver sees, but tapping "End Trip"
+          // here runs the exact same confirmAndEndTrip flow as that control.
+          if (!locked && t.assignmentUniqueId == _activeNudgeTripId) ...[
+            const SizedBox(height: 12),
+            TripCompletionNudge(
+              trip: t,
+              onChanged: widget.onRefresh,
+              onDismiss: () => setState(() {
+                _nudgeDismissed.add(t.assignmentUniqueId);
+                _activeNudgeTripId = null;
+              }),
+            ),
+          ],
           // A completed trip has nothing left to start/end or navigate/scan
           // for — those controls disappear entirely rather than rendering
           // disabled, so the card reads as a finished record, not a stalled
           // in-progress one. The stop/household list below still shows what
           // was actually collected.
-          if (!t.isFinished) ...[
+          //
+          // isClosed (status == Completed on the server), NOT isFinished/
+          // progress.completed: ending a trip is now a driver-confirmed
+          // action (see TripCompletionNudge above) rather than something the
+          // backend does silently the moment the last stop resolves. A
+          // fully-resolved-but-not-yet-ended trip must keep these controls
+          // available, or ending it becomes impossible once the nudge above
+          // is dismissed.
+          if (!t.isClosed) ...[
             const SizedBox(height: 12),
             TripLifecycleControl(
               trip: t,

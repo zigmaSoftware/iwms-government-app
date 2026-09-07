@@ -1007,6 +1007,7 @@ class SupervisorRetripRequest {
     required this.pendingCollectionPoints,
     required this.pendingHouseholds,
     required this.createdAt,
+    this.reviewRemarks = '',
   });
 
   final String uniqueId;
@@ -1033,6 +1034,11 @@ class SupervisorRetripRequest {
   final List<SupervisorRetripStop> pendingHouseholds;
 
   final DateTime? createdAt;
+
+  /// Why the supervisor approved/rejected it. Empty while still Pending —
+  /// the requests list surfaces this on an already-decided card so a driver's
+  /// rejection reason doesn't require opening the review screen.
+  final String reviewRemarks;
 
   bool get isPending => status.toLowerCase() == 'pending';
 
@@ -1092,6 +1098,7 @@ class SupervisorRetripRequest {
       pendingCollectionPoints: stops(live, 'collection_points'),
       pendingHouseholds: stops(live, 'households'),
       createdAt: DateTime.tryParse(_str(j['created_at'])),
+      reviewRemarks: _str(j['review_remarks']),
     );
   }
 }

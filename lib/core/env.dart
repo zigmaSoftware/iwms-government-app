@@ -10,8 +10,16 @@ const bool kProd = bool.fromEnvironment(
 const bool kEnforcePermissions =
     bool.fromEnvironment('VITE_ENFORCE_PERMISSIONS', defaultValue: true);
 
-const String _defaultGovernmentApiBase = 'http://115.245.93.26:9001/api/v1';
-const String _defaultGovernmentBackendOrigin = 'http://115.245.93.26:9001';
+// const String _defaultGovernmentApiBase = 'http://115.245.93.26:9001/api/v1';
+// const String _defaultGovernmentBackendOrigin = 'http://115.245.93.26:9001';
+
+
+// const String _defaultGovernmentApiBase = 'http://10.128.67.197:8000/api/v1';
+// const String _defaultGovernmentBackendOrigin = 'http://10.128.67.197:8000';
+
+const String _defaultGovernmentApiBase = 'http://192.168.3.120:8000/api/v1';
+const String _defaultGovernmentBackendOrigin = 'http://192.168.3.120:8000';
+
 
 // Override the government backend bases via dart-define if needed.
 const String _localApiOverride = String.fromEnvironment(

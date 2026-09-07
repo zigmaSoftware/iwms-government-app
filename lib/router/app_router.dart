@@ -396,8 +396,70 @@ class AppRouter {
     return null;
   }
 
+  /// Surfaces this app refuses to land a staff user on, however the backend
+  /// reports them.
+  ///
+  /// `admin` is deprecated on mobile: the dashboard is a web surface, and a
+  /// staff member holding admin permissions alongside a field role (very
+  /// common — see `infer_app_surfaces` on the backend, where `admin` is also
+  /// the catch-all for any role it can't classify) was being stopped at the
+  /// "Choose module" picker on every single login instead of going straight
+  /// to work.
+  ///
+  /// Nothing is deleted: `/admin/home`, `DashboardScreen` and
+  /// `StaffModulePickerScreen` all stay registered and compiling, so
+  /// re-enabling this is a one-line change to this set. They are simply never
+  /// offered, never auto-selected, and `_isLocationAllowed` now bounces a
+  /// direct `/admin/*` deep link back to the user's real surface.
+  static const Set<String> _deprecatedSurfaceKeys = {'admin'};
+
+  /// The surfaces left after dropping deprecated ones — what routing and the
+  /// (now unreachable) picker actually see.
+  ///
+  /// Falls back to Driver when filtering empties the list rather than
+  /// returning nothing: an empty list makes [_defaultRouteFor] send an
+  /// authenticated user to the citizen login screen, which is a dead end they
+  /// can't even log out of. This is the driver app, so Driver is the sane
+  /// landing place for any staff account that has nothing else left — an
+  /// admin-only account then sees the normal "no trip assigned" empty state
+  /// instead of a broken redirect.
+  @visibleForTesting
+  static List<AppSurfaceAccess> selectableSurfaces(
+    List<AppSurfaceAccess> surfaces,
+  ) {
+    final routable =
+        surfaces.where((surface) => surface.route.isNotEmpty).toList();
+    final live = routable
+        .where((surface) =>
+            !_deprecatedSurfaceKeys.contains(surface.key.toLowerCase()))
+        .toList();
+    if (live.isNotEmpty) return live;
+    return const [
+      AppSurfaceAccess(
+        key: 'driver',
+        label: 'Driver',
+        route: AppRoutePaths.driverHome,
+        isDefault: true,
+      ),
+    ];
+  }
+
+  /// True when [route] belongs to a surface this app no longer lands on — used
+  /// to ignore a backend `landing` route still pointing at the admin
+  /// dashboard.
+  static bool _isDeprecatedRoute(String route) {
+    final key = _surfaceForLocation(route);
+    return key != null && _deprecatedSurfaceKeys.contains(key);
+  }
+
   List<AppSurfaceAccess> _resolveAccessibleSurfaces(
       AuthStateAuthenticated auth) {
+    return selectableSurfaces(_rawSurfacesFor(auth));
+  }
+
+  /// The surfaces as reported by the backend (or inferred from the role when
+  /// the login response carried none) — BEFORE deprecated ones are dropped.
+  List<AppSurfaceAccess> _rawSurfacesFor(AuthStateAuthenticated auth) {
     final bundle = auth.permissionBundle;
     if (bundle != null && bundle.appSurfaces.isNotEmpty) {
       return bundle.appSurfaces
@@ -473,8 +535,15 @@ class AppRouter {
       return AppRoutePaths.staffModuleSelection;
     }
 
+    // The backend's own `landing` hint wins — EXCEPT when it points at a
+    // deprecated surface. `build_landing` derives it from `app_surfaces[0]`,
+    // so an account whose first surface was admin still gets a
+    // landing of `/admin/home`; honouring that would walk straight back into
+    // the surface we just filtered out.
     final landingRoute = auth.permissionBundle?.landing?.route;
-    if (landingRoute != null && landingRoute.isNotEmpty) {
+    if (landingRoute != null &&
+        landingRoute.isNotEmpty &&
+        !_isDeprecatedRoute(landingRoute)) {
       return landingRoute;
     }
 
@@ -504,7 +573,7 @@ class AppRouter {
     );
   }
 
-  String? _surfaceForLocation(String location) {
+  static String? _surfaceForLocation(String location) {
     if (location.startsWith('/citizen/')) return 'citizen';
     if (location.startsWith('/operator/')) return 'operator';
     if (location.startsWith('/driver/')) return 'driver';
