@@ -27,6 +27,11 @@ class ApiConfig {
   // Attendance module (face registration/recognition, daily register,
   // staff profile) was moved under this prefix on the government backend.
   static const String attendanceBase = '${desktopBase}attendance/';
+  /// Server-declared face-recognition setup for attendance (which engine is
+  /// active, whether it is usable right now, capture rules). Lets the backend
+  /// switch face providers via its own .env with no app release — see
+  /// `FaceConfigRepository`.
+  static const String attendanceFaceConfig = '${attendanceBase}face-config/';
   static const bool legacyRoleAssignEnabled = false;
   static const bool legacyTripAssignEnabled = false;
   static const String wasteSummaryEndpoint =
