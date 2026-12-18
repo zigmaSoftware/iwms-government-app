@@ -31,6 +31,7 @@ class VehicleBreakdownReport {
   const VehicleBreakdownReport({
     required this.uniqueId,
     required this.tripAssignmentId,
+    required this.tripDate,
     required this.breakdownVehicleNo,
     required this.replacementVehicleNo,
     required this.originalDriverName,
@@ -44,10 +45,12 @@ class VehicleBreakdownReport {
     required this.approvalStatus,
     required this.rejectionRemarks,
     required this.photoUrls,
+    required this.pendingCollectionPointIds,
   });
 
   final String uniqueId;
   final String tripAssignmentId;
+  final String tripDate;
   final String breakdownVehicleNo;
   final String replacementVehicleNo;
   final String originalDriverName;
@@ -61,6 +64,11 @@ class VehicleBreakdownReport {
   final String approvalStatus;
   final String rejectionRemarks;
   final List<String> photoUrls;
+
+  /// Pending bin stops to carry over to the replacement trip. The backend
+  /// requires these on approve for a bin trip; household stops always carry
+  /// over on their own and are not listed here.
+  final List<String> pendingCollectionPointIds;
 
   bool get isPending => approvalStatus.toUpperCase() == 'PENDING';
 
@@ -78,6 +86,17 @@ class VehicleBreakdownReport {
     return '';
   }
 
+  static List<String> _pendingCollectionPointIds(dynamic pendingStops) {
+    if (pendingStops is! Map) return const [];
+    final points = pendingStops['collection_points'];
+    if (points is! List) return const [];
+    return points
+        .whereType<Map>()
+        .map((p) => _str(p['unique_id']))
+        .where((id) => id.isNotEmpty)
+        .toList();
+  }
+
   factory VehicleBreakdownReport.fromJson(Map<String, dynamic> j) {
     final rawPhotos = j['photos'];
     final photoUrls = rawPhotos is List
@@ -90,6 +109,9 @@ class VehicleBreakdownReport {
     return VehicleBreakdownReport(
       uniqueId: _str(j['unique_id']),
       tripAssignmentId: _str(j['trip_assignment_id']),
+      tripDate: _str((j['trip_assignment_detail'] is Map)
+          ? (j['trip_assignment_detail'] as Map)['trip_date']
+          : null),
       breakdownVehicleNo: _detailVehicleNo(j['breakdown_vehicle_detail']),
       replacementVehicleNo: _detailVehicleNo(j['replacement_vehicle_detail']),
       originalDriverName: _detailName(j['original_driver_detail']),
@@ -103,6 +125,7 @@ class VehicleBreakdownReport {
       approvalStatus: _str(j['approval_status']),
       rejectionRemarks: _str(j['rejection_remarks']),
       photoUrls: photoUrls,
+      pendingCollectionPointIds: _pendingCollectionPointIds(j['pending_stops']),
     );
   }
 }

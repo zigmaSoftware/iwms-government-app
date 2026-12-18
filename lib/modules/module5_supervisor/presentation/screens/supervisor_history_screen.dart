@@ -116,6 +116,9 @@ class _SupervisorHistoryScreenState extends State<SupervisorHistoryScreen> {
                   padding: const EdgeInsets.only(bottom: 12),
                   child: SupervisorAssignmentCard(
                     assignment: a,
+                    // Full card, not the collapsed "completed" row — history
+                    // is where a finished trip's details are read.
+                    historical: true,
                     onTap: () =>
                         SupervisorAssignmentDetailSheet.show(context, a),
                   ),

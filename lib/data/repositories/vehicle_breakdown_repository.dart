@@ -30,13 +30,18 @@ class VehicleBreakdownRepository {
       '${d.second.toString().padLeft(2, '0')}';
 
   Future<List<VehicleBreakdownOption>> fetchAvailableVehicles(
-    DateTime date,
-  ) async {
+    DateTime date, {
+    String? excludeId,
+  }) async {
     try {
       final dio = await authorizedDio();
       final res = await dio.get(
         ApiConfig.vehicleBreakdownAvailableVehicles,
-        queryParameters: {'date': _fmtDate(date)},
+        queryParameters: {
+          'date': _fmtDate(date),
+          if (excludeId != null && excludeId.isNotEmpty)
+            'exclude_id': excludeId,
+        },
       );
       return _rawList(res.data)
           .map(VehicleBreakdownOption.vehicleFromJson)
@@ -50,13 +55,21 @@ class VehicleBreakdownRepository {
 
   Future<List<VehicleBreakdownOption>> fetchAvailableStaff(
     DateTime date,
-    String role,
-  ) async {
+    String role, {
+    String? tripAssignmentId,
+  }) async {
     try {
       final dio = await authorizedDio();
       final res = await dio.get(
         ApiConfig.vehicleBreakdownAvailableStaff,
-        queryParameters: {'date': _fmtDate(date), 'role': role},
+        queryParameters: {
+          'date': _fmtDate(date),
+          'role': role,
+          // Lets the backend narrow "busy" to crews working this trip's own
+          // time slot, instead of anyone with a trip that day.
+          if (tripAssignmentId != null && tripAssignmentId.isNotEmpty)
+            'trip_assignment_id': tripAssignmentId,
+        },
       );
       return _rawList(res.data)
           .map(VehicleBreakdownOption.staffFromJson)
@@ -87,8 +100,10 @@ class VehicleBreakdownRepository {
         'breakdown_vehicle_id': breakdownVehicleId,
         'breakdown_reason': breakdownReason,
         'breakdown_time': _fmtTime(breakdownTime),
-        if (breakdownLat != null) 'breakdown_lat': breakdownLat,
-        if (breakdownLng != null) 'breakdown_lng': breakdownLng,
+        if (breakdownLat != null)
+          'breakdown_lat': breakdownLat.toStringAsFixed(7),
+        if (breakdownLng != null)
+          'breakdown_lng': breakdownLng.toStringAsFixed(7),
         if (breakdownLocation != null && breakdownLocation.trim().isNotEmpty)
           'breakdown_location': breakdownLocation,
         if (collectedWeightBeforeBreakdownKg != null)
@@ -129,9 +144,7 @@ class VehicleBreakdownRepository {
           if (approvalStatus != null) 'approval_status': approvalStatus,
         },
       );
-      return _rawList(res.data)
-          .map(VehicleBreakdownReport.fromJson)
-          .toList();
+      return _rawList(res.data).map(VehicleBreakdownReport.fromJson).toList();
     } on DioException catch (e) {
       throw VehicleBreakdownException(_message(e));
     } catch (e) {
@@ -145,6 +158,7 @@ class VehicleBreakdownRepository {
     required String replacementVehicleId,
     required String replacementDriverId,
     required String replacementOperatorId,
+    List<String> collectionPointIds = const [],
   }) async {
     try {
       final dio = await authorizedDio();
@@ -155,6 +169,10 @@ class VehicleBreakdownRepository {
           'replacement_vehicle_id': replacementVehicleId,
           'replacement_driver_id': replacementDriverId,
           'replacement_operator_id': replacementOperatorId,
+          // A bin trip is rejected without these; every pending stop carries
+          // over to the replacement trip.
+          if (collectionPointIds.isNotEmpty)
+            'collection_point_ids': collectionPointIds,
         },
       );
     } on DioException catch (e) {
@@ -164,7 +182,8 @@ class VehicleBreakdownRepository {
     }
   }
 
-  Future<void> reject(String uniqueId, {required String rejectionRemarks}) async {
+  Future<void> reject(String uniqueId,
+      {required String rejectionRemarks}) async {
     try {
       final dio = await authorizedDio();
       await dio.patch(
@@ -199,6 +218,18 @@ class VehicleBreakdownRepository {
     final data = e.response?.data;
     if (data is Map && data['detail'] != null) return data['detail'].toString();
     if (data is Map && data['error'] != null) return data['error'].toString();
+    // DRF validation errors are keyed by field, often with a list of messages.
+    // Preserve those reasons instead of showing Dio's generic HTTP 400 text.
+    if (data is Map) {
+      final messages = data.entries.map((entry) {
+        final value = entry.value;
+        final message = value is List ? value.join(' ') : value.toString();
+        if (entry.key == 'non_field_errors') return message;
+        final label = entry.key.toString().replaceAll('_', ' ');
+        return '$label: $message';
+      }).toList();
+      if (messages.isNotEmpty) return messages.join('\n');
+    }
     return e.message ?? 'Network error';
   }
 }

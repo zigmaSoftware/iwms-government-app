@@ -36,8 +36,85 @@ class SupervisorRepository {
   static const String _households = ApiConfig.customerList;
   static const String _alternativeStaffTemplates =
       '${ApiConfig.desktopBase}schedule-setup/alternative-staff-templates/';
-  static const String _retripRequests =
-      '${ApiConfig.desktopBase}schedule-operations/retrip-requests/';
+
+  // ------------------------------------------------------------------
+  // TODAY'S OPERATIONS (trip plans → today's trips, "No collection today")
+  // ------------------------------------------------------------------
+
+  /// Today's Trip Plans under this supervisor, each with its state for the
+  /// day (`NEEDS_ASSIGNMENT`, `NO_COLLECTION`, `BLOCKED`, a trip status…).
+  Future<List<SupervisorPlanOption>> fetchTodayPlanOptions() async {
+    try {
+      final dio = await authorizedDio();
+      final response = await dio.get(ApiConfig.supervisorTodayPlanOptions);
+      final rows = response.data is Map ? response.data['results'] : null;
+      return (rows is List ? rows : const [])
+          .whereType<Map>()
+          .map((row) =>
+              SupervisorPlanOption.fromJson(Map<String, dynamic>.from(row)))
+          .toList(growable: false);
+    } on DioException catch (e) {
+      throw SupervisorException(_message(e));
+    }
+  }
+
+  /// Generate today's trips for the selected Trip Plans.
+  Future<void> assignSelectedPlans(List<String> tripPlanIds) async {
+    try {
+      final dio = await authorizedDio();
+      final response = await dio.post(ApiConfig.supervisorGenerateSelected,
+          data: {'trip_plan_ids': tripPlanIds});
+      // The server answers 200 even when it skipped every plan, listing why
+      // under `blocked` — surface that instead of claiming success.
+      final data = response.data is Map ? response.data as Map : const {};
+      final assigned = [
+        ...(data['created'] as List? ?? const []),
+        ...(data['existing'] as List? ?? const []),
+      ];
+      final blocked = (data['blocked'] as List? ?? const [])
+          .whereType<Map>()
+          .map((b) => b['reason']?.toString() ?? '')
+          .where((r) => r.isNotEmpty)
+          .toSet();
+      if (assigned.isEmpty) {
+        throw SupervisorException(blocked.isEmpty
+            ? 'The trip could not be assigned. Please refresh and try again.'
+            : blocked.join('. '));
+      }
+    } on DioException catch (e) {
+      throw SupervisorException(_message(e));
+    }
+  }
+
+  /// Suspend today's collection for [tripPlanIds]; the backend notifies the
+  /// assigned crew and the affected customers.
+  Future<void> declareNoCollection({
+    required List<String> tripPlanIds,
+    required String reasonCode,
+    String reasonText = '',
+  }) async {
+    try {
+      final dio = await authorizedDio();
+      await dio.post(ApiConfig.supervisorNoCollection, data: {
+        'trip_plan_ids': tripPlanIds,
+        'reason_code': reasonCode,
+        'reason_text': reasonText.trim(),
+      });
+    } on DioException catch (e) {
+      throw SupervisorException(_message(e));
+    }
+  }
+
+  /// Revoke a "No collection today" notice, restoring the day's service.
+  Future<void> revokeNoCollection(String noticeId, {String reason = ''}) async {
+    try {
+      final dio = await authorizedDio();
+      await dio.post(ApiConfig.supervisorRevokeNoCollection,
+          data: {'notice_id': noticeId, 'reason': reason.trim()});
+    } on DioException catch (e) {
+      throw SupervisorException(_message(e));
+    }
+  }
 
   /// Fetch the requesting supervisor's authorised zone scope.
   ///
@@ -53,6 +130,17 @@ class SupervisorRepository {
   /// Fetch today's (or [date]'s) assignments, optionally scoped to [zoneIds].
   /// When the supervisor has multiple zones we fetch per-zone and merge, since
   /// the backend filter accepts a single `zone_id`.
+  Future<SupervisorAssignment> fetchAssignment(String id) async {
+    final dio = await authorizedDio();
+    try {
+      final response = await dio.get('$_assignments$id/');
+      return SupervisorAssignment.fromJson(
+          Map<String, dynamic>.from(response.data as Map));
+    } on DioException catch (e) {
+      throw SupervisorException(_message(e));
+    }
+  }
+
   Future<List<SupervisorAssignment>> fetchAssignments({
     DateTime? date,
     List<String> zoneIds = const [],
@@ -283,12 +371,14 @@ class SupervisorRepository {
   Future<List<SupervisorCrewOption>> fetchAvailableDrivers({
     String? excludeTemplateId,
   }) =>
-      _fetchAvailableStaffByRole('driver', excludeTemplateId: excludeTemplateId);
+      _fetchAvailableStaffByRole('driver',
+          excludeTemplateId: excludeTemplateId);
 
   Future<List<SupervisorCrewOption>> fetchAvailableOperators({
     String? excludeTemplateId,
   }) =>
-      _fetchAvailableStaffByRole('operator', excludeTemplateId: excludeTemplateId);
+      _fetchAvailableStaffByRole('operator',
+          excludeTemplateId: excludeTemplateId);
 
   Future<List<SupervisorCrewOption>> _fetchAvailableStaffByRole(
     String role, {
@@ -347,7 +437,8 @@ class SupervisorRepository {
 
   /// Alternative staff templates already created under this supervisor's
   /// hierarchy (backend scopes the list automatically).
-  Future<List<SupervisorAltStaffTemplate>> fetchAlternativeStaffTemplates() async {
+  Future<List<SupervisorAltStaffTemplate>>
+      fetchAlternativeStaffTemplates() async {
     try {
       final dio = await authorizedDio();
       final res = await dio.get(_alternativeStaffTemplates);
@@ -455,90 +546,6 @@ class SupervisorRepository {
     }
   }
 
-  // ------------------------------------------------------------------
-  // RE-TRIP REQUESTS
-  // ------------------------------------------------------------------
-
-  /// Re-Trip requests raised by drivers on trips this supervisor owns.
-  ///
-  /// `mine=true` matches the assignments filter — the backend scopes to
-  /// `assignment__trip_plan_id__supervisor_id == me` — so this returns exactly
-  /// the requests the supervisor is responsible for deciding.
-  Future<List<SupervisorRetripRequest>> fetchRetripRequests({
-    String status = 'Pending',
-    bool mine = true,
-  }) async {
-    try {
-      final dio = await authorizedDio();
-      final res = await dio.get(_retripRequests, queryParameters: {
-        if (status.isNotEmpty) 'status': status,
-        if (mine) 'mine': 'true',
-      });
-      return _rawList(res.data).map(SupervisorRetripRequest.fromJson).toList();
-    } on DioException catch (e) {
-      throw SupervisorException(_message(e));
-    } catch (e) {
-      throw SupervisorException(e.toString());
-    }
-  }
-
-  /// Approve a Re-Trip request: ends the old trip and opens a continuation
-  /// carrying the leftover work. Returns the new assignment's id.
-  ///
-  /// [collectionPointIds] are DAILY stop ids the supervisor ticked, and apply
-  /// to BIN trips only. Pass null for a household/bulk trip, where every
-  /// remaining household carries over automatically — sending an empty list
-  /// there would read as "carry nothing".
-  Future<String?> approveRetripRequest(
-    String requestId, {
-    List<String>? collectionPointIds,
-    String? remarks,
-  }) async {
-    try {
-      final dio = await authorizedDio();
-      final res = await dio.post(
-        '$_retripRequests$requestId/approve/',
-        data: {
-          if (collectionPointIds != null)
-            'collection_point_ids': collectionPointIds,
-          if (remarks != null && remarks.trim().isNotEmpty)
-            'remarks': remarks.trim(),
-        },
-      );
-      final data = res.data;
-      if (data is Map && data['new_assignment_id'] != null) {
-        return data['new_assignment_id'].toString();
-      }
-      return null;
-    } on DioException catch (e) {
-      throw SupervisorException(_message(e));
-    } catch (e) {
-      throw SupervisorException(e.toString());
-    }
-  }
-
-  /// Decline a Re-Trip request — the trip stays In Progress and the driver is
-  /// notified to continue the remaining stops.
-  Future<void> rejectRetripRequest(
-    String requestId, {
-    String? remarks,
-  }) async {
-    try {
-      final dio = await authorizedDio();
-      await dio.post(
-        '$_retripRequests$requestId/reject/',
-        data: {
-          if (remarks != null && remarks.trim().isNotEmpty)
-            'remarks': remarks.trim(),
-        },
-      );
-    } on DioException catch (e) {
-      throw SupervisorException(_message(e));
-    } catch (e) {
-      throw SupervisorException(e.toString());
-    }
-  }
-
   /// Creates a new staff template ("Team"). [geo] carries the supervisor's
   /// own hierarchy ids (state/district/area_type/.../panchayat) since a
   /// brand-new template has no parent record to inherit geo from.
@@ -558,8 +565,7 @@ class SupervisorRepository {
         if (geo?.districtId != null) 'district_id': geo!.districtId,
         if (geo?.areaTypeId != null) 'area_type_id': geo!.areaTypeId,
         if (geo?.corporationId != null) 'corporation_id': geo!.corporationId,
-        if (geo?.municipalityId != null)
-          'municipality_id': geo!.municipalityId,
+        if (geo?.municipalityId != null) 'municipality_id': geo!.municipalityId,
         if (geo?.townPanchayatId != null)
           'town_panchayat_id': geo!.townPanchayatId,
         if (geo?.panchayatUnionId != null)

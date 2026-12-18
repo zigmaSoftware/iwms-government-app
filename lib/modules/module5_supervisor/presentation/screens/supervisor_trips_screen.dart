@@ -1,13 +1,14 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 
+import 'package:iwms_citizen_app/data/models/trip_retrip_models.dart';
 import 'package:iwms_citizen_app/modules/module5_supervisor/data/supervisor_models.dart';
 import 'package:iwms_citizen_app/modules/module5_supervisor/logic/supervisor_bloc.dart';
 import 'package:iwms_citizen_app/modules/module5_supervisor/presentation/theme/supervisor_theme.dart';
 import 'package:iwms_citizen_app/modules/module5_supervisor/presentation/screens/supervisor_retrip_review_screen.dart';
 import 'package:iwms_citizen_app/modules/module5_supervisor/presentation/screens/supervisor_trip_map_screen.dart';
 import 'package:iwms_citizen_app/modules/module5_supervisor/presentation/widgets/supervisor_assignment_card.dart';
-import 'package:iwms_citizen_app/modules/module5_supervisor/presentation/widgets/supervisor_retrip_card.dart';
+import 'package:iwms_citizen_app/modules/module5_supervisor/presentation/widgets/supervisor_retrip_panel.dart';
 import 'package:iwms_citizen_app/modules/module5_supervisor/presentation/widgets/supervisor_assignment_detail_sheet.dart';
 import 'package:iwms_citizen_app/modules/module5_supervisor/presentation/widgets/supervisor_state_views.dart';
 import 'package:iwms_citizen_app/modules/module5_supervisor/presentation/widgets/supervisor_trip_actions_sheet.dart';
@@ -70,7 +71,7 @@ class _SupervisorTripsScreenState extends State<SupervisorTripsScreen> {
 
   Future<void> _openReview(
     BuildContext context,
-    SupervisorRetripRequest request,
+    TripRetripRequest request,
   ) async {
     final bloc = context.read<SupervisorBloc>();
     final decided = await SupervisorRetripReviewScreen.push(context, request);
@@ -164,6 +165,12 @@ class _SupervisorTripsScreenState extends State<SupervisorTripsScreen> {
         separatorBuilder: (_, __) => const SizedBox(height: 12),
         itemBuilder: (_, i) => SupervisorAssignmentCard(
           assignment: filtered[i],
+          // Device clock stands in for the server wall clock — the
+          // government backend's assignments list carries no `as_of`.
+          serverNow: DateTime.now(),
+          onAlertHandled: () => context
+              .read<SupervisorBloc>()
+              .add(const SupervisorRefreshRequested()),
           onTap: () =>
               SupervisorAssignmentDetailSheet.show(context, filtered[i]),
           onNavigate: () => Navigator.of(context).push(

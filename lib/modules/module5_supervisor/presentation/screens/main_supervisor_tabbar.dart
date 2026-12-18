@@ -1,8 +1,13 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
+import 'package:iwms_citizen_app/core/permissions/feature_access.dart';
+import 'package:iwms_citizen_app/core/permissions/app_screens.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 
 import 'package:iwms_citizen_app/core/di.dart';
 import 'package:iwms_citizen_app/core/push/pending_notification_tap.dart';
+import 'package:iwms_citizen_app/core/push/push_notification_service.dart';
 import 'package:iwms_citizen_app/logic/auth/auth_bloc.dart';
 import 'package:iwms_citizen_app/logic/auth/auth_event.dart';
 import 'package:iwms_citizen_app/logic/auth/auth_state.dart';
@@ -10,6 +15,7 @@ import 'package:iwms_citizen_app/modules/module5_supervisor/data/supervisor_repo
 import 'package:iwms_citizen_app/modules/module5_supervisor/logic/supervisor_bloc.dart';
 import 'package:iwms_citizen_app/modules/module5_supervisor/presentation/screens/attendance/supervisor_attendance_page.dart';
 import 'package:iwms_citizen_app/modules/module5_supervisor/presentation/screens/supervisor_assignments_screen.dart';
+import 'package:iwms_citizen_app/modules/module5_supervisor/presentation/screens/supervisor_delay_review_screen.dart';
 import 'package:iwms_citizen_app/modules/module5_supervisor/presentation/screens/supervisor_attendance_screen.dart'
     as attendance;
 import 'package:iwms_citizen_app/modules/module5_supervisor/presentation/screens/supervisor_home_page.dart';
@@ -50,13 +56,38 @@ class _SupervisorShell extends StatefulWidget {
   State<_SupervisorShell> createState() => _SupervisorShellState();
 }
 
-class _SupervisorShellState extends State<_SupervisorShell> {
+class _SupervisorShellState extends State<_SupervisorShell>
+    with WidgetsBindingObserver {
+  Timer? _refreshTimer;
+  StreamSubscription<Map<String, dynamic>>? _pushSub;
+
+  /// Foreground pushes that mean the supervisor's trips / decisions changed.
+  static bool _isTripPush(String type) =>
+      type == 'TRIP_ASSIGNED' ||
+      type == 'TRIP_DELAY_REPORTED' ||
+      type.startsWith('RETRIP_') ||
+      type == 'NO_COLLECTION_TODAY' ||
+      type == 'COLLECTION_RESTORED' ||
+      type == 'VEHICLE_BREAKDOWN_REPORTED' ||
+      type == 'CUSTOMER_AVAILABLE';
+
   static const _slotTabs = <SupervisorNavTab>[
     SupervisorNavTab.dashboard,
     SupervisorNavTab.trips,
     SupervisorNavTab.attendance,
     SupervisorNavTab.profile,
   ];
+
+  /// The app screen that unlocks each slot, or null when the slot is always
+  /// available. The slot list above deliberately stays a fixed four:
+  /// [SupervisorAnimatedNavBar] asserts on that count, so gating is applied to
+  /// the tab's body in [_buildTab] instead of by removing a slot.
+  static const _tabScreens = <SupervisorNavTab, String?>{
+    SupervisorNavTab.dashboard: AppScreens.supervisorDashboard,
+    SupervisorNavTab.trips: AppScreens.supervisorTrips,
+    SupervisorNavTab.attendance: AppScreens.supervisorAttendance,
+    SupervisorNavTab.profile: null,
+  };
 
   late SupervisorNavTab _activeTab = widget.initialTab;
 
@@ -67,21 +98,62 @@ class _SupervisorShellState extends State<_SupervisorShell> {
     // background or from terminated), then keep listening for later taps.
     PendingNotificationTap.pending.addListener(_handlePendingTap);
     WidgetsBinding.instance.addPostFrameCallback((_) => _handlePendingTap());
+
+    // Keep the trip board live: poll while the Trips/Dashboard tab is on
+    // screen, reload on resume, and reload as soon as a relevant push lands.
+    WidgetsBinding.instance.addObserver(this);
+    _refreshTimer = Timer.periodic(const Duration(seconds: 30), (_) {
+      if (mounted &&
+          WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed &&
+          (ModalRoute.of(context)?.isCurrent ?? false) &&
+          (_activeTab == SupervisorNavTab.trips ||
+              _activeTab == SupervisorNavTab.dashboard)) {
+        context.read<SupervisorBloc>().add(const SupervisorRefreshRequested());
+      }
+    });
+    _pushSub = PushNotificationService.instance.events.listen((data) {
+      if (!mounted) return;
+      if (_isTripPush(data['type']?.toString() ?? '')) {
+        context.read<SupervisorBloc>().add(const SupervisorRefreshRequested());
+      }
+    });
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed && mounted) {
+      context.read<SupervisorBloc>().add(const SupervisorRefreshRequested());
+    }
   }
 
   @override
   void dispose() {
     PendingNotificationTap.pending.removeListener(_handlePendingTap);
+    _refreshTimer?.cancel();
+    _pushSub?.cancel();
+    WidgetsBinding.instance.removeObserver(this);
     super.dispose();
   }
 
   /// A tapped Re-Trip push lands the supervisor on the Trips tab (where the
-  /// pinned request banner lives) and opens the review screen directly.
+  /// pinned request banner lives) and opens the review screen directly; a
+  /// tapped trip-delay push opens that delay report.
   Future<void> _handlePendingTap() async {
     final data = PendingNotificationTap.pending.value;
     if (data == null || !mounted) return;
 
     final type = data['type']?.toString() ?? '';
+    if (type == 'TRIP_DELAY_REPORTED') {
+      PendingNotificationTap.take();
+      _setTab(SupervisorNavTab.trips);
+      final bloc = context.read<SupervisorBloc>()
+        ..add(const SupervisorRefreshRequested());
+      final reportId = data['delay_report_id']?.toString() ?? '';
+      if (reportId.isEmpty) return;
+      final changed = await SupervisorDelayReviewScreen.push(context, reportId);
+      if (changed == true) bloc.add(const SupervisorRefreshRequested());
+      return;
+    }
     if (!type.startsWith('RETRIP_')) return;
 
     // Claim it before awaiting so a rebuild can't double-handle it.
@@ -94,7 +166,11 @@ class _SupervisorShellState extends State<_SupervisorShell> {
 
     // Only a REQUESTED push has something to decide; approved/rejected are
     // informational (and are the driver's notifications anyway).
-    if (type != 'RETRIP_REQUESTED') return;
+    if (type != 'RETRIP_REQUESTED' &&
+        type != 'RETRIP_REMINDER' &&
+        type != 'RETRIP_ESCALATED') {
+      return;
+    }
 
     final decided = await openSupervisorRetripFromNotification(
       context,
@@ -184,11 +260,8 @@ class _SupervisorShellState extends State<_SupervisorShell> {
 
     // Pending Re-Trip requests badge the Trips slot — a driver is blocked
     // waiting on the decision, so it must be visible from any tab.
-    final pendingRetrips = context
-        .watch<SupervisorBloc>()
-        .state
-        .pendingRetripRequests
-        .length;
+    final pendingRetrips =
+        context.watch<SupervisorBloc>().state.pendingRetripRequests.length;
 
     final navItems = <SupervisorNavItem>[
       const SupervisorNavItem(
@@ -260,6 +333,11 @@ class _SupervisorShellState extends State<_SupervisorShell> {
 
   Widget _buildTab(String name) {
     final empId = _identityEmpId();
+    final requiredScreen = _tabScreens[_activeTab];
+    if (requiredScreen != null && !context.canSeeScreen(requiredScreen)) {
+      return _NoAccessTab(tabLabel: _labelFor(_activeTab));
+    }
+
     switch (_activeTab) {
       case SupervisorNavTab.dashboard:
         return SupervisorHomePage(
@@ -281,5 +359,62 @@ class _SupervisorShellState extends State<_SupervisorShell> {
           onLogout: _logout,
         );
     }
+  }
+
+  String _labelFor(SupervisorNavTab tab) {
+    switch (tab) {
+      case SupervisorNavTab.dashboard:
+        return 'Dashboard';
+      case SupervisorNavTab.trips:
+        return 'Trips';
+      case SupervisorNavTab.attendance:
+        return 'Attendance';
+      case SupervisorNavTab.profile:
+        return 'Profile';
+    }
+  }
+}
+
+/// Shown in place of a tab's real content when the signed-in supervisor has
+/// not been granted the screen behind it. The nav slot itself always stays —
+/// [SupervisorAnimatedNavBar] is a fixed 4-slot layout — so only the body
+/// changes.
+class _NoAccessTab extends StatelessWidget {
+  const _NoAccessTab({required this.tabLabel});
+
+  final String tabLabel;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      color: SupervisorTheme.background,
+      alignment: Alignment.center,
+      padding: const EdgeInsets.symmetric(horizontal: 32),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(
+            Icons.lock_outline_rounded,
+            size: 40,
+            color: SupervisorTheme.mutedText,
+          ),
+          const SizedBox(height: 12),
+          Text(
+            "You don't have access to $tabLabel.",
+            textAlign: TextAlign.center,
+            style: TextStyle(color: SupervisorTheme.mutedText, fontSize: 14),
+          ),
+          const SizedBox(height: 4),
+          Text(
+            'Ask your administrator to grant it in Staff Access Configuration.',
+            textAlign: TextAlign.center,
+            style: TextStyle(
+              color: SupervisorTheme.mutedText.withOpacity(0.7),
+              fontSize: 12,
+            ),
+          ),
+        ],
+      ),
+    );
   }
 }

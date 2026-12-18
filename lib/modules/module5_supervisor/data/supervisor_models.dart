@@ -3,7 +3,137 @@
 // `/api/v1/schedule-masters/daily-trip-assignments/`.
 
 import 'package:iwms_citizen_app/data/models/operator_trip_models.dart'
-    show OperatorTripCrew;
+    show OperatorTripCrew, OperatorTripCrewMember;
+
+/// A "No collection today" notice on a Trip Plan (see
+/// `SupervisorRepository.declareNoCollection`).
+class SupervisorServiceNotice {
+  const SupervisorServiceNotice({
+    required this.uniqueId,
+    required this.reasonCode,
+    required this.reasonLabel,
+    required this.reasonText,
+    required this.staffRecipientCount,
+    required this.customerRecipientCount,
+  });
+
+  final String uniqueId;
+  final String reasonCode;
+  final String reasonLabel;
+  final String reasonText;
+  final int staffRecipientCount;
+  final int customerRecipientCount;
+
+  String get explanation =>
+      reasonText.trim().isNotEmpty ? reasonText.trim() : reasonLabel;
+
+  factory SupervisorServiceNotice.fromJson(Map<String, dynamic> json) =>
+      SupervisorServiceNotice(
+        uniqueId: json['unique_id']?.toString() ?? '',
+        reasonCode: json['reason_code']?.toString() ?? '',
+        reasonLabel: json['reason_label']?.toString() ?? 'Operational issue',
+        reasonText: json['reason_text']?.toString() ?? '',
+        staffRecipientCount:
+            int.tryParse('${json['staff_recipient_count'] ?? 0}') ?? 0,
+        customerRecipientCount:
+            int.tryParse('${json['customer_recipient_count'] ?? 0}') ?? 0,
+      );
+}
+
+/// One of today's Trip Plans under this supervisor, as returned by
+/// `daily-trip-assignments/today-plan-options/` — drives the home page's
+/// today operations (assign, "No collection today", restore service).
+class SupervisorPlanOption {
+  const SupervisorPlanOption({
+    required this.tripPlanId,
+    required this.displayCode,
+    required this.collectionType,
+    required this.scheduledTime,
+    required this.state,
+    required this.vehicleNo,
+    required this.teamCode,
+    required this.driverName,
+    required this.operatorName,
+    required this.areaName,
+    this.assignmentId,
+    this.blockingReason,
+    this.notice,
+    this.teamMembers = const [],
+  });
+
+  final String tripPlanId;
+  final String displayCode;
+  final String collectionType;
+  final String scheduledTime;
+  final String state;
+  final String vehicleNo;
+  final String teamCode;
+  final String driverName;
+  final String operatorName;
+  final String areaName;
+  final String? assignmentId;
+  final String? blockingReason;
+  final SupervisorServiceNotice? notice;
+
+  /// Driver, operator and extra operators of the plan's team, with photos.
+  final List<OperatorTripCrewMember> teamMembers;
+
+  bool get needsAssignment => state == 'NEEDS_ASSIGNMENT';
+  bool get noCollection => state == 'NO_COLLECTION';
+  bool get blocked => state == 'BLOCKED' || state == 'NOT_SCHEDULED';
+  bool get canDeclareNoCollection =>
+      !noCollection &&
+      state != 'NOT_SCHEDULED' &&
+      state.toLowerCase() != 'in progress' &&
+      state.toLowerCase() != 'completed';
+  String get collectionLabel {
+    if (collectionType == 'household_collection') return 'Household';
+    if (collectionType == 'bin_collection') return 'Bin collection';
+    if (collectionType == 'bulk_waste_collection') return 'Bulk waste';
+    return 'Collection';
+  }
+
+  factory SupervisorPlanOption.fromJson(Map<String, dynamic> json) {
+    final wards = (json['ward_names'] as List? ?? const [])
+        .map((e) => e.toString())
+        .where((e) => e.trim().isNotEmpty)
+        .toList();
+    final noticeJson = json['notice'];
+    return SupervisorPlanOption(
+      tripPlanId: json['trip_plan_id']?.toString() ?? '',
+      displayCode: json['display_code']?.toString() ?? 'Trip Plan',
+      collectionType: json['collection_type']?.toString() ?? '',
+      scheduledTime: json['scheduled_time']?.toString() ?? '',
+      state: json['state']?.toString() ?? 'BLOCKED',
+      assignmentId: json['assignment_id']?.toString(),
+      blockingReason: json['blocking_reason']?.toString(),
+      vehicleNo: json['vehicle_no']?.toString() ?? 'Vehicle not assigned',
+      teamCode: json['team_code']?.toString() ?? 'Team not assigned',
+      driverName: json['driver_name']?.toString() ?? '',
+      operatorName: json['operator_name']?.toString() ?? '',
+      areaName: wards.isNotEmpty
+          ? wards
+              .map((w) => w.toLowerCase().startsWith('ward') ? w : 'Ward $w')
+              .join(', ')
+          // Government scoping is state/district/local body/ward — no zones —
+          // so fall back to the local body name, then any zone name.
+          : (json['local_body_name']?.toString() ??
+              json['panchayat_name']?.toString() ??
+              json['zone_name']?.toString() ??
+              'Assigned service area'),
+      notice: noticeJson is Map
+          ? SupervisorServiceNotice.fromJson(
+              Map<String, dynamic>.from(noticeJson))
+          : null,
+      teamMembers: (json['team_members'] as List? ?? const [])
+          .whereType<Map>()
+          .map((m) =>
+              OperatorTripCrewMember.fromJson(Map<String, dynamic>.from(m)))
+          .toList(),
+    );
+  }
+}
+
 
 /// The zone scope a supervisor is authorised to operate in.
 class SupervisorZoneScope {
@@ -55,6 +185,73 @@ class SupervisorZoneScope {
   );
 }
 
+enum TripAlertSeverity { critical, warning, info }
+
+enum TripAlertKind {
+  breakdown,
+  retrip,
+  rejected,
+  noDriver,
+  noVehicle,
+  startOverdue,
+  delay,
+  customersWaiting,
+  awaitingClosure,
+}
+
+/// One open problem (or notice) on a trip, shown in the card's alerts row and
+/// the alerts sheet.
+class SupervisorTripAlert {
+  const SupervisorTripAlert({
+    required this.kind,
+    required this.title,
+    required this.short,
+    this.detail = '',
+    this.time,
+    this.waitingStops = const [],
+    this.refId,
+    this.imageUrls = const [],
+  });
+
+  final TripAlertKind kind;
+  final String title;
+
+  /// Fits the card's one-line alerts row: "Vehicle breakdown".
+  final String short;
+  final String detail;
+
+  /// "15:31" when the source records when it happened.
+  final String? time;
+
+  /// Only for [TripAlertKind.customersWaiting].
+  final List<SupervisorStop> waitingStops;
+
+  /// The breakdown / delay report this alert is about, so the sheet can open
+  /// that exact record.
+  final String? refId;
+
+  /// Evidence photos the driver attached.
+  final List<String> imageUrls;
+
+  /// Customers waiting count once per customer, everything else once.
+  int get count => waitingStops.isEmpty ? 1 : waitingStops.length;
+
+  TripAlertSeverity get severity => switch (kind) {
+        TripAlertKind.breakdown ||
+        TripAlertKind.retrip ||
+        TripAlertKind.rejected ||
+        TripAlertKind.noDriver ||
+        TripAlertKind.noVehicle =>
+          TripAlertSeverity.critical,
+        TripAlertKind.startOverdue ||
+        TripAlertKind.delay =>
+          TripAlertSeverity.warning,
+        TripAlertKind.customersWaiting ||
+        TripAlertKind.awaitingClosure =>
+          TripAlertSeverity.info,
+      };
+}
+
 /// A single daily trip assignment as the supervisor sees it.
 /// A single stop on an assignment's route — a bin collection point or a
 /// household — unified so the detail sheet can render one Amazon-style
@@ -75,6 +272,8 @@ class SupervisorStop {
     this.collectedAt,
     this.collectedWeightKg,
     this.imageUrl,
+    this.customerAvailableAt,
+    this.customerAvailableNote,
   });
 
   final String uniqueId;
@@ -96,6 +295,18 @@ class SupervisorStop {
   // household stop carries one only if the driver's weighment attached a
   // photo. Null in both cases means "no photo", never an error state.
   final String? imageUrl;
+
+  /// Household only: when the customer tapped "I'm home now" in the citizen
+  /// app after the stop was marked Collect Later.
+  final DateTime? customerAvailableAt;
+  final String? customerAvailableNote;
+
+  /// The customer says they're home and the crew hasn't resolved it yet.
+  bool get customerWaiting =>
+      customerAvailableAt != null &&
+      !isCollected &&
+      const {'collect later', 'skipped', 'pending'}
+          .contains(status.trim().toLowerCase());
 
   bool get isSkippedOrDeferred =>
       !isCollected &&
@@ -141,6 +352,8 @@ class SupervisorStop {
       collectedAt: _parseDate(json['collected_at']),
       collectedWeightKg: _parseDouble(json['collected_weight_kg']),
       imageUrl: json['image']?.toString(),
+      customerAvailableAt: _parseDate(json['customer_available_at']),
+      customerAvailableNote: json['customer_available_note']?.toString(),
     );
   }
 
@@ -161,6 +374,7 @@ class SupervisorAssignment {
     required this.zoneId,
     required this.zoneName,
     required this.wardName,
+    this.areaIsWard = false,
     required this.tripCode,
     required this.wasteTypeName,
     required this.vehicleNo,
@@ -179,6 +393,16 @@ class SupervisorAssignment {
     this.hasBulk = false,
     this.totalTripTimeSeconds,
     this.tripCount = 1,
+    this.actualStartAt,
+    this.actualEndAt,
+    this.actualStartTime = '',
+    this.actualEndTime = '',
+    this.breakdownInfo = const {},
+    this.retripInfo = const {},
+    this.tripLogSummary = const {},
+    this.staffSource = '',
+    this.tripEvents = const [],
+    this.tripPlanId = '',
   });
 
   final String uniqueId;
@@ -186,6 +410,11 @@ class SupervisorAssignment {
   final String zoneId;
   final String zoneName;
   final String wardName;
+
+  /// True when [wardName] came from the trip's ward — false when it fell
+  /// back to the panchayat / location name — so the UI only says "Ward"
+  /// when it really is one.
+  final bool areaIsWard;
   final String tripCode;
   final String wasteTypeName;
   final String vehicleNo;
@@ -207,6 +436,188 @@ class SupervisorAssignment {
   // This assignment's 1-based position among today's assignments for the
   // same trip plan — 1 normally, 2+ for a Re-Trip continuation.
   final int tripCount;
+  final DateTime? actualStartAt;
+  final DateTime? actualEndAt;
+  final String actualStartTime;
+  final String actualEndTime;
+  final Map<String, dynamic> breakdownInfo;
+  final Map<String, dynamic> retripInfo;
+  final Map<String, dynamic> tripLogSummary;
+  final String staffSource;
+  final List<Map<String, dynamic>> tripEvents;
+
+  /// The Trip Plan this daily trip was generated from.
+  final String tripPlanId;
+
+  bool get isRemaining => !isCompleted && !isCancelled;
+  int get collectedCount => stops.where((s) => s.isCollected).length;
+  int get unavailableCount => stops
+      .where((s) =>
+          !s.isCollected &&
+          {'missed', 'not available'}.contains(s.status.toLowerCase()))
+      .length;
+  int get deferredCount => stops
+      .where((s) =>
+          !s.isCollected &&
+          {'skipped', 'collect later'}.contains(s.status.toLowerCase()))
+      .length;
+  int get unresolvedCount => stops.length - collectedCount - unavailableCount;
+
+  /// Households whose customer tapped "I'm home now" and is still waiting.
+  int get customersWaitingCount => stops.where((s) => s.customerWaiting).length;
+  bool get awaitingClosure =>
+      isInProgress && stops.isNotEmpty && unresolvedCount == 0;
+  bool get hasPendingBreakdown =>
+      breakdownInfo['approval_status']?.toString().toUpperCase() == 'PENDING';
+  bool get hasPendingRetrip =>
+      retripInfo['status']?.toString().toUpperCase() == 'PENDING';
+
+  /// Titles of everything on this trip that needs a look — the Trips tab's
+  /// "Needs attention" filter only checks whether this is empty.
+  List<String> attentionLabels(DateTime serverNow) =>
+      alerts(serverNow).map((a) => a.title).toList();
+
+  /// Every open alert on this trip, most severe first. Customers waiting
+  /// collapse into one alert carrying the stops, so a route with 300
+  /// "I'm home now" taps is still one row.
+  ///
+  /// Uses the server's local wall clock, never the device's date or timezone.
+  List<SupervisorTripAlert> alerts(DateTime serverNow) {
+    if (!isRemaining) return const [];
+    final alerts = <SupervisorTripAlert>[];
+    if (hasPendingBreakdown) {
+      alerts.add(SupervisorTripAlert(
+        kind: TripAlertKind.breakdown,
+        title: 'Vehicle breakdown needs review',
+        short: 'Vehicle breakdown',
+        detail: [
+          breakdownInfo['breakdown_reason'],
+          breakdownInfo['breakdown_vehicle_no'] ?? vehicleNo,
+        ].where((v) => v != null && v.toString().trim().isNotEmpty).join(' · '),
+        time: _clock(breakdownInfo['breakdown_time']),
+        refId: breakdownInfo['unique_id']?.toString(),
+        imageUrls: (breakdownInfo['photos'] as List? ?? const [])
+            .map((u) => u.toString())
+            .where((u) => u.isNotEmpty)
+            .toList(),
+      ));
+    }
+    if (hasPendingRetrip) {
+      alerts.add(const SupervisorTripAlert(
+        kind: TripAlertKind.retrip,
+        title: 'Re-Trip decision needed',
+        short: 'Re-Trip decision',
+        detail: 'The driver asked to continue this route on another trip',
+      ));
+    }
+    if (approvalStatus.toUpperCase() == 'REJECTED') {
+      alerts.add(const SupervisorTripAlert(
+        kind: TripAlertKind.rejected,
+        title: 'Assignment rejected',
+        short: 'Assignment rejected',
+        detail: 'Resolve it before the driver can start',
+      ));
+    }
+    if (driverName.isEmpty) {
+      alerts.add(const SupervisorTripAlert(
+        kind: TripAlertKind.noDriver,
+        title: 'No driver assigned',
+        short: 'No driver',
+        detail: 'Assign a driver before the trip can start',
+      ));
+    }
+    if (vehicleNo.isEmpty) {
+      alerts.add(const SupervisorTripAlert(
+        kind: TripAlertKind.noVehicle,
+        title: 'No vehicle assigned',
+        short: 'No vehicle',
+        detail: 'Assign a vehicle before the trip can start',
+      ));
+    }
+    if (isScheduled && tripDate != null && scheduledTime.isNotEmpty) {
+      final parts = scheduledTime.split(':');
+      final hour = int.tryParse(parts.first);
+      final minute = parts.length > 1 ? int.tryParse(parts[1]) : null;
+      if (hour != null && minute != null) {
+        final scheduled = DateTime(
+            tripDate!.year, tripDate!.month, tripDate!.day, hour, minute);
+        final wallNow = DateTime(serverNow.year, serverNow.month, serverNow.day,
+            serverNow.hour, serverNow.minute);
+        final late = wallNow.difference(scheduled).inMinutes;
+        if (late > 0) {
+          final lateText =
+              late >= 60 ? '${late ~/ 60}h ${late % 60}m' : '${late}m';
+          final time = scheduledTime.length > 5
+              ? scheduledTime.substring(0, 5)
+              : scheduledTime;
+          alerts.add(SupervisorTripAlert(
+            kind: TripAlertKind.startOverdue,
+            title: 'Start overdue · $lateText',
+            short: 'Start overdue · $lateText',
+            detail: driverName.isEmpty
+                ? 'The $time trip has not started'
+                : '$driverName has not started the $time trip',
+          ));
+        }
+      }
+    }
+    for (final e in tripEvents) {
+      final label = e['label']?.toString() ?? '';
+      if (!label.startsWith('Delay:') ||
+          e['status']?.toString().toUpperCase() == 'RESOLVED') {
+        continue;
+      }
+      final reason = label.substring('Delay:'.length).trim();
+      alerts.add(SupervisorTripAlert(
+        kind: TripAlertKind.delay,
+        title: 'Driver reported a delay',
+        short: 'Driver delay',
+        detail: [reason, e['detail']]
+            .where((v) => v != null && v.toString().trim().isNotEmpty)
+            .join(' · '),
+        time: _clock(e['at']),
+        refId: e['unique_id']?.toString(),
+        imageUrls: [
+          if ((e['image']?.toString() ?? '').isNotEmpty) e['image'].toString(),
+        ],
+      ));
+    }
+    final waiting = stops.where((s) => s.customerWaiting).toList();
+    if (waiting.isNotEmpty) {
+      alerts.add(SupervisorTripAlert(
+        kind: TripAlertKind.customersWaiting,
+        title: waiting.length == 1
+            ? 'Customer waiting for pickup'
+            : 'Customers waiting for pickup',
+        short: 'Customers waiting',
+        detail: 'Pressed \u201cI\u2019m home now\u201d',
+        waitingStops: waiting,
+      ));
+    }
+    if (awaitingClosure) {
+      alerts.add(const SupervisorTripAlert(
+        kind: TripAlertKind.awaitingClosure,
+        title: 'All stops resolved, awaiting trip closure',
+        short: 'Awaiting closure',
+        detail: 'The driver closes the trip from the driver app',
+      ));
+    }
+    alerts.sort((a, b) => a.severity.index.compareTo(b.severity.index));
+    return alerts;
+  }
+
+  /// "15:31" from an ISO timestamp or a bare "15:31:07" time.
+  static String? _clock(dynamic value) {
+    if (value == null) return null;
+    final raw = value.toString();
+    final parsed = DateTime.tryParse(raw);
+    if (parsed != null) {
+      final local = parsed.isUtc ? parsed.toLocal() : parsed;
+      return '${local.hour.toString().padLeft(2, '0')}:${local.minute.toString().padLeft(2, '0')}';
+    }
+    final m = RegExp(r'^(\d{2}):(\d{2})').firstMatch(raw);
+    return m == null ? null : '${m[1]}:${m[2]}';
+  }
 
   /// "Bin Collection", "Household Collection", "Bulk Waste Collection", a
   /// combination, or "Collection" if none of the flags are set.
@@ -263,7 +674,8 @@ class SupervisorAssignment {
     // The daily-trip-assignments endpoint returns a trip's wards as a list
     // (`wards_detail`) — a trip can technically cover more than one ward —
     // so use the first one for the single-line assignment card display.
-    final wardsDetail = (json['wards_detail'] as List?) ?? const [];
+    final wardsDetail =
+        (json['wards_detail'] as List?) ?? (json['wards'] as List?) ?? const [];
     final ward = wardsDetail.isNotEmpty && wardsDetail.first is Map
         ? wardsDetail.first as Map
         : const {};
@@ -271,6 +683,11 @@ class SupervisorAssignment {
     final wasteType = (json['waste_type'] as Map?) ?? const {};
     final vehicle = (json['vehicle'] as Map?) ?? const {};
     final staff = (json['effective_staff'] as Map?) ?? const {};
+    // A closed trip shows who/what actually ran it (from its trip log), not
+    // the currently-effective staff/vehicle.
+    final log = (json['trip_log_summary'] as Map?) ?? const {};
+    final closed = {'COMPLETED', 'CANCELLED'}
+        .contains(_normStatus(json['status'], fallback: 'SCHEDULED'));
 
     final wardName = ward['ward_name']?.toString() ??
         panchayat['panchayat_name']?.toString() ??
@@ -299,17 +716,23 @@ class SupervisorAssignment {
           zone['unique_id']?.toString() ?? ward['zone_id']?.toString() ?? '',
       zoneName: zoneName,
       wardName: wardName,
+      areaIsWard: (ward['ward_name']?.toString() ?? '').isNotEmpty,
       tripCode: tripPlan['display_code']?.toString() ??
           json['unique_id']?.toString() ??
           '',
       wasteTypeName: wasteType['waste_type_name']?.toString() ??
           tripPlan['waste_type_name']?.toString() ??
           '',
-      vehicleNo: vehicle['vehicle_no']?.toString() ??
+      vehicleNo: (closed ? log['vehicle_no'] : null)?.toString() ??
+          vehicle['vehicle_no']?.toString() ??
           tripPlan['vehicle_no']?.toString() ??
           '',
-      driverName: staff['driver']?.toString() ?? '',
-      operatorName: staff['operator']?.toString() ?? '',
+      driverName: (closed ? log['driver'] : null)?.toString() ??
+          staff['driver']?.toString() ??
+          '',
+      operatorName: (closed ? log['operator'] : null)?.toString() ??
+          staff['operator']?.toString() ??
+          '',
       status: _normStatus(json['status'], fallback: 'SCHEDULED'),
       approvalStatus: json['approval_status']?.toString() ?? 'PENDING',
       tripDate: _parseDate(json['trip_date']),
@@ -329,6 +752,24 @@ class SupervisorAssignment {
         json['total_trip_time_seconds']?.toString() ?? '',
       ),
       tripCount: int.tryParse(json['trip_count']?.toString() ?? '') ?? 1,
+      actualStartAt: _parseDate(json['actual_start_at']),
+      actualEndAt: _parseDate(json['actual_end_at']),
+      actualStartTime: json['actual_start_time']?.toString() ?? '',
+      actualEndTime: json['actual_end_time']?.toString() ?? '',
+      breakdownInfo:
+          Map<String, dynamic>.from(json['breakdown_info'] as Map? ?? const {}),
+      retripInfo:
+          Map<String, dynamic>.from(json['retrip_info'] as Map? ?? const {}),
+      tripLogSummary: Map<String, dynamic>.from(
+          json['trip_log_summary'] as Map? ?? const {}),
+      staffSource: staff['source']?.toString() ?? '',
+      tripPlanId: json['trip_plan_id']?.toString() ??
+          tripPlan['unique_id']?.toString() ??
+          '',
+      tripEvents: (json['trip_events'] as List? ?? const [])
+          .whereType<Map>()
+          .map((e) => Map<String, dynamic>.from(e))
+          .toList(),
     );
   }
 
@@ -369,6 +810,7 @@ class SupervisorAssignment {
       zoneId: zone['unique_id']?.toString() ?? '',
       zoneName: zoneName,
       wardName: wardName,
+      areaIsWard: (ward['ward_name']?.toString() ?? '').isNotEmpty,
       tripCode: tripAssignment['display_code']?.toString() ??
           json['unique_id']?.toString() ??
           '',
@@ -945,153 +1387,6 @@ class SupervisorHousehold {
       isActive: j['is_active'] == true,
       latitude: _str(j['latitude']),
       longitude: _str(j['longitude']),
-    );
-  }
-}
-
-// ============================================================
-// RE-TRIP REQUESTS
-// ============================================================
-
-/// One outstanding stop the driver could not finish, as listed in a Re-Trip
-/// request's `live_pending` block. Covers both stop kinds: a bin collection
-/// point (with an optional bin) and a household customer.
-class SupervisorRetripStop {
-  const SupervisorRetripStop({
-    required this.uniqueId,
-    required this.name,
-    required this.status,
-    required this.sequence,
-  });
-
-  /// The DAILY stop row id (`DailyTripCollectionPoint.unique_id` /
-  /// `DailyTripHouseholdCollection.unique_id`) — this is what the approve
-  /// endpoint expects back in `collection_point_ids`.
-  final String uniqueId;
-  final String name;
-  final String status;
-  final int sequence;
-
-  factory SupervisorRetripStop.fromJson(Map<String, dynamic> j) {
-    return SupervisorRetripStop(
-      uniqueId: _str(j['unique_id']),
-      name: _str(j['name']).isNotEmpty ? _str(j['name']) : _str(j['unique_id']),
-      status: _str(j['status']),
-      sequence: int.tryParse(_str(j['sequence'])) ?? 0,
-    );
-  }
-}
-
-/// A driver's request to close a trip that still has stops, awaiting this
-/// supervisor's decision.
-///
-/// The approve flow differs by [collectionType]:
-///   * household / bulk — every remaining household carries over; the
-///     supervisor only confirms.
-///   * bin — the supervisor ticks which collection points carry over, and
-///     sends those stop ids as `collection_point_ids`.
-class SupervisorRetripRequest {
-  const SupervisorRetripRequest({
-    required this.uniqueId,
-    required this.assignmentUniqueId,
-    required this.status,
-    required this.reason,
-    required this.collectionType,
-    required this.areaName,
-    required this.vehicleNo,
-    required this.requestedByName,
-    required this.tripDate,
-    required this.scheduledTime,
-    required this.pendingBinCount,
-    required this.pendingHouseholdCount,
-    required this.pendingCollectionPoints,
-    required this.pendingHouseholds,
-    required this.createdAt,
-  });
-
-  final String uniqueId;
-  final String assignmentUniqueId;
-  final String status;
-  final String reason;
-
-  /// `bin` | `household` | `bulk` (from the trip plan).
-  final String collectionType;
-  final String areaName;
-  final String vehicleNo;
-  final String requestedByName;
-  final String tripDate;
-  final String scheduledTime;
-
-  /// Counts snapshotted when the driver raised the request.
-  final int pendingBinCount;
-  final int pendingHouseholdCount;
-
-  /// Recomputed server-side on every read — a colleague may have collected a
-  /// stop since the request was raised, so the supervisor ticks boxes against
-  /// reality, not history.
-  final List<SupervisorRetripStop> pendingCollectionPoints;
-  final List<SupervisorRetripStop> pendingHouseholds;
-
-  final DateTime? createdAt;
-
-  bool get isPending => status.toLowerCase() == 'pending';
-
-  /// Household and bulk trips both carry every remaining stop automatically —
-  /// only bin trips offer a per-stop choice.
-  ///
-  /// The backend's `TripPlan.collection_type` choices are the full values
-  /// `bin_collection` / `household_collection` / `bulk_waste_collection` (see
-  /// `TripPlanSerializer.get_collection_type`) — never the bare
-  /// `household`/`bulk`/`bin`, so match on `contains` rather than equality.
-  bool get isHousehold =>
-      collectionType.contains('household') || collectionType.contains('bulk');
-
-  /// Live count, preferred over the snapshot for anything the supervisor acts on.
-  int get livePendingTotal =>
-      pendingCollectionPoints.length + pendingHouseholds.length;
-
-  /// Snapshot count, for "the driver saw N stops" copy.
-  int get snapshotPendingTotal => pendingBinCount + pendingHouseholdCount;
-
-  List<SupervisorRetripStop> get liveStops =>
-      isHousehold ? pendingHouseholds : pendingCollectionPoints;
-
-  factory SupervisorRetripRequest.fromJson(Map<String, dynamic> j) {
-    List<SupervisorRetripStop> stops(dynamic block, String key) {
-      if (block is! Map) return const [];
-      final raw = block[key];
-      if (raw is! List) return const [];
-      return raw
-          .whereType<Map>()
-          .map((e) => SupervisorRetripStop.fromJson(
-                Map<String, dynamic>.from(e),
-              ))
-          .toList();
-    }
-
-    // `live_pending` is authoritative; fall back to the driver's snapshot if an
-    // older payload omits it.
-    final live = j['live_pending'] ?? j['pending_snapshot'];
-
-    return SupervisorRetripRequest(
-      uniqueId: _str(j['unique_id']),
-      assignmentUniqueId: _str(j['assignment_unique_id']).isNotEmpty
-          ? _str(j['assignment_unique_id'])
-          : _str(j['assignment']),
-      status: _str(j['status']).isNotEmpty ? _str(j['status']) : 'Pending',
-      reason: _str(j['reason']),
-      collectionType: _str(j['collection_type']).toLowerCase(),
-      areaName: _str(j['area_name']),
-      vehicleNo: _str(j['vehicle_no']),
-      requestedByName: _str(j['requested_by_name']),
-      tripDate: _str(j['trip_date']),
-      scheduledTime: _str(j['scheduled_time']),
-      pendingBinCount: int.tryParse(_str(j['pending_bin_count'])) ?? 0,
-      pendingHouseholdCount:
-          int.tryParse(_str(j['pending_household_count'])) ?? 0,
-      pendingCollectionPoints: stops(live, 'collection_points'),
-      pendingHouseholds: stops(live, 'households'),
-      createdAt: DateTime.tryParse(_str(j['created_at'])),
     );
   }
 }

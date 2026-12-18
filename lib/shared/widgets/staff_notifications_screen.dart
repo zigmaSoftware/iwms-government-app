@@ -143,6 +143,25 @@ class _StaffNotificationsScreenState extends State<StaffNotificationsScreen> {
         return Icons.check_circle_rounded;
       case 'RETRIP_REJECTED':
         return Icons.cancel_rounded;
+      case 'RETRIP_REMINDER':
+        return Icons.alarm_rounded;
+      case 'RETRIP_ESCALATED':
+        return Icons.priority_high_rounded;
+      case 'RETRIP_EXPIRED':
+        return Icons.timer_off_rounded;
+      case 'TRIP_DELAY_REPORTED':
+        return Icons.timer_rounded;
+      case 'NO_COLLECTION_TODAY':
+        return Icons.event_busy_rounded;
+      case 'COLLECTION_RESTORED':
+        return Icons.event_available_rounded;
+      case 'TICKET_ESCALATED_TO':
+      case 'TICKET_ESCALATED':
+        return Icons.report_problem_rounded;
+      case 'CUSTOMER_AVAILABLE':
+        return Icons.how_to_reg_rounded;
+      case 'TRIP_ASSIGNED':
+        return Icons.assignment_turned_in_rounded;
       default:
         return Icons.notifications_rounded;
     }

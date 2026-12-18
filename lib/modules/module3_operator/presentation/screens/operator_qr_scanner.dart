@@ -1,7 +1,10 @@
 import 'dart:convert';
+import 'dart:io';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:http/http.dart' as http;
+import 'package:image_picker/image_picker.dart';
 import 'package:mobile_scanner/mobile_scanner.dart';
 
 import 'package:iwms_citizen_app/core/api_config.dart';
@@ -17,6 +20,8 @@ import 'package:iwms_citizen_app/modules/module2_driver/presentation/theme/capta
 import 'package:iwms_citizen_app/modules/module2_driver/presentation/widgets/household_collect_sheet.dart';
 import 'package:iwms_citizen_app/modules/module3_operator/services/locationservices.dart';
 import 'package:iwms_citizen_app/modules/module3_operator/utils/assignment_status_store.dart';
+import 'package:iwms_citizen_app/shared/services/collection_photo_proof_service.dart';
+import 'package:iwms_citizen_app/shared/widgets/collection_photo_permission_dialog.dart';
 
 class OperatorQRScanner extends StatefulWidget {
   const OperatorQRScanner({
@@ -443,6 +448,7 @@ class _OperatorQRScannerState extends State<OperatorQRScanner> {
 
   Future<void> _markHouseholdStatus({
     required String customerId,
+    required String customerName,
     required String status,
     required String reason,
     required String? assignmentId,
@@ -452,14 +458,62 @@ class _OperatorQRScannerState extends State<OperatorQRScanner> {
       throw Exception('No active household assignment found.');
     }
 
+    // "Not available" needs a geotagged, watermarked photo as evidence —
+    // same rule as the household list's action sheet.
+    CollectionPhotoProof? proof;
+    if (status == 'not_available') {
+      proof = await _captureHouseholdStatusProof(
+        customerName: customerName,
+        assignmentId: trimmedAssignmentId,
+      );
+      if (proof == null) {
+        throw Exception(
+          'A geotagged photo is required to mark this household not available.',
+        );
+      }
+    }
+
     await getIt<OperatorTripRepository>().markHouseholdStatus(
       customerId: customerId,
       status: status,
       reason: reason,
       assignmentId: trimmedAssignmentId,
-      latitude: LocationService.latitude.toString(),
-      longitude: LocationService.longitude.toString(),
+      latitude: proof?.latitude.toStringAsFixed(6) ??
+          LocationService.latitude.toString(),
+      longitude: proof?.longitude.toStringAsFixed(6) ??
+          LocationService.longitude.toString(),
+      evidenceImage: proof?.file,
     );
+  }
+
+  Future<CollectionPhotoProof?> _captureHouseholdStatusProof({
+    required String customerName,
+    required String assignmentId,
+  }) async {
+    FocusManager.instance.primaryFocus?.unfocus();
+    await Future<void>.delayed(const Duration(milliseconds: 120));
+    const service = CollectionPhotoProofService();
+    try {
+      await service.ensureCaptureReady();
+      final captured = await ImagePicker().pickImage(
+        source: ImageSource.camera,
+        imageQuality: 88,
+        maxWidth: 1920,
+        maxHeight: 1920,
+      );
+      if (captured == null) return null;
+      return service.stamp(
+        source: File(captured.path),
+        wasteType: 'HOUSEHOLD - NOT AVAILABLE',
+        stopLabel: customerName,
+        assignmentId: assignmentId,
+      );
+    } on CollectionPhotoProofException catch (e) {
+      if (mounted) await handleCollectionPhotoProofFailure(context, e);
+      return null;
+    } catch (_) {
+      return null;
+    }
   }
 
   Future<DailyAssignmentModel?> _resolveActiveAssignment() async {
@@ -654,6 +708,7 @@ class _OperatorQRScannerState extends State<OperatorQRScanner> {
               try {
                 await _markHouseholdStatus(
                   customerId: customerId,
+                  customerName: customerName,
                   status: status,
                   reason: reason,
                   assignmentId: assignmentId,

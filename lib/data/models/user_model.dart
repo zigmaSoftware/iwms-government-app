@@ -46,6 +46,7 @@ class GeoScope extends Equatable {
     this.townPanchayatId,
     this.panchayatUnionId,
     this.panchayatId,
+    this.label,
   });
 
   final String? stateId;
@@ -57,13 +58,36 @@ class GeoScope extends Equatable {
   final String? panchayatUnionId;
   final String? panchayatId;
 
+  /// Name of the most specific level in the scope (e.g. "Anthiyur
+  /// Panchayat"), for display only.
+  final String? label;
+
   static String? _uniqueId(dynamic node) {
     if (node is Map) return node['unique_id']?.toString();
     return null;
   }
 
+  static String? _name(dynamic node) {
+    if (node is! Map) return null;
+    final name = node['name']?.toString().trim() ?? '';
+    return name.isEmpty ? null : name;
+  }
+
   static GeoScope? fromApi(dynamic json) {
     if (json is! Map) return null;
+    final storedLabel = json['label']?.toString().trim() ?? '';
+    final label = storedLabel.isNotEmpty
+        ? storedLabel
+        : [
+            'panchayat',
+            'town_panchayat',
+            'panchayat_union',
+            'municipality',
+            'corporation',
+            'district',
+            'state',
+          ].map((k) => _name(json[k])).firstWhere((n) => n != null,
+              orElse: () => null);
     final scope = GeoScope(
       stateId: _uniqueId(json['state']),
       districtId: _uniqueId(json['district']),
@@ -73,6 +97,7 @@ class GeoScope extends Equatable {
       townPanchayatId: _uniqueId(json['town_panchayat']),
       panchayatUnionId: _uniqueId(json['panchayat_union']),
       panchayatId: _uniqueId(json['panchayat']),
+      label: label,
     );
     return scope.isEmpty ? null : scope;
   }
@@ -99,6 +124,7 @@ class GeoScope extends Equatable {
         if (panchayatUnionId != null)
           'panchayat_union': {'unique_id': panchayatUnionId},
         if (panchayatId != null) 'panchayat': {'unique_id': panchayatId},
+        if (label != null) 'label': label,
       };
 
   @override
@@ -111,6 +137,7 @@ class GeoScope extends Equatable {
         townPanchayatId,
         panchayatUnionId,
         panchayatId,
+        label,
       ];
 }
 

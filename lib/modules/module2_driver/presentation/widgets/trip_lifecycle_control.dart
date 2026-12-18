@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:get_it/get_it.dart';
 
@@ -51,55 +53,15 @@ class _TripLifecycleControlState extends State<TripLifecycleControl> {
     }
   }
 
-  Future<void> _end({String? reason}) async {
-    if (_busy) return;
-    setState(() => _busy = true);
-    try {
-      final result = await GetIt.instance<OperatorTripRepository>().endTrip(
-        widget.trip.assignmentUniqueId,
-        reason: reason,
-      );
-
-      if (result.reasonRequired) {
-        if (!mounted) return;
-        setState(() => _busy = false);
-        final givenReason = await showEndTripReasonSheet(
-          context,
-          pendingBinCount: result.pendingBinCount,
-          pendingHouseholdCount: result.pendingHouseholdCount,
-        );
-        if (givenReason != null && givenReason.trim().isNotEmpty) {
-          await _end(reason: givenReason.trim());
-        }
-        return;
-      }
-
-      if (result.ended) {
-        if (mounted) AppFlash.success(context, 'Trip completed');
-      } else if (result.retripRequested) {
-        if (mounted) {
-          AppFlash.success(
-            context,
-            'Requested next trip for the remaining stops — awaiting supervisor approval',
-          );
-        }
-      }
-      widget.onChanged();
-    } on OperatorTripException catch (e) {
-      if (mounted) AppFlash.error(context, e.message);
-    } finally {
-      if (mounted) setState(() => _busy = false);
-    }
-  }
-
   Future<void> _confirmEnd() async {
-    final confirmed = await showModalBottomSheet<bool>(
-      context: context,
-      showDragHandle: true,
-      backgroundColor: CaptainTheme.surface,
-      builder: (sheetContext) => _ConfirmEndSheet(trip: widget.trip),
+    await confirmAndEndTrip(
+      context,
+      trip: widget.trip,
+      onChanged: widget.onChanged,
+      setBusy: (busy) {
+        if (mounted) setState(() => _busy = busy);
+      },
     );
-    if (confirmed == true) await _end();
   }
 
   @override
@@ -111,7 +73,13 @@ class _TripLifecycleControlState extends State<TripLifecycleControl> {
       return _PendingRetripBanner(retrip: retrip);
     }
 
-    if (widget.locked || trip.isFinished) {
+    // isClosed (status == Completed on the server), NOT isFinished/
+    // progress.completed: ending a trip is now a driver-confirmed action
+    // (see TripCompletionNudge) rather than something the backend does
+    // silently the moment the last stop resolves. A fully-resolved-but-not-
+    // yet-ended trip must keep showing this button — hiding it here would
+    // leave the driver with no way to end it if they dismiss the nudge.
+    if (widget.locked || trip.isClosed) {
       return const SizedBox.shrink();
     }
 
@@ -149,6 +117,89 @@ class _TripLifecycleControlState extends State<TripLifecycleControl> {
         ),
       ),
     );
+  }
+}
+
+/// Runs the confirm-then-end sequence for [trip]: the confirm sheet, then
+/// `endTrip()`, then (if the backend asks for one) the reason sheet, then a
+/// final `endTrip(reason: ...)`.
+///
+/// Top-level and reusable so [TripLifecycleControl]'s own button and
+/// `TripCompletionNudge` (the floating "all stops resolved — end trip?"
+/// prompt) share exactly one place that knows how to end a trip, rather than
+/// each having its own copy of this sequence to keep in sync.
+///
+/// [setBusy], if given, is called with true/false around the network calls —
+/// callers without their own busy indicator can omit it.
+Future<void> confirmAndEndTrip(
+  BuildContext context, {
+  required OperatorTripToday trip,
+  required VoidCallback onChanged,
+  void Function(bool busy)? setBusy,
+}) async {
+  final confirmed = await showModalBottomSheet<bool>(
+    context: context,
+    showDragHandle: true,
+    backgroundColor: CaptainTheme.surface,
+    builder: (sheetContext) => _ConfirmEndSheet(trip: trip),
+  );
+  if (confirmed != true) return;
+  if (!context.mounted) return;
+  await _endTrip(context, trip: trip, onChanged: onChanged, setBusy: setBusy);
+}
+
+Future<void> _endTrip(
+  BuildContext context, {
+  required OperatorTripToday trip,
+  required VoidCallback onChanged,
+  void Function(bool busy)? setBusy,
+  String? reason,
+}) async {
+  setBusy?.call(true);
+  try {
+    final result = await GetIt.instance<OperatorTripRepository>().endTrip(
+      trip.assignmentUniqueId,
+      reason: reason,
+    );
+
+    if (result.reasonRequired) {
+      setBusy?.call(false);
+      if (!context.mounted) return;
+      final givenReason = await showEndTripReasonSheet(
+        context,
+        pendingBinCount: result.pendingBinCount,
+        pendingHouseholdCount: result.pendingHouseholdCount,
+      );
+      if (givenReason != null &&
+          givenReason.trim().isNotEmpty &&
+          context.mounted) {
+        await _endTrip(
+          context,
+          trip: trip,
+          onChanged: onChanged,
+          setBusy: setBusy,
+          reason: givenReason.trim(),
+        );
+      }
+      return;
+    }
+
+    if (result.ended) {
+      if (context.mounted) AppFlash.success(context, 'Trip completed');
+    } else if (result.retripRequested) {
+      if (context.mounted) {
+        AppFlash.success(
+          context,
+          'Requested next trip for the remaining stops — '
+          'awaiting supervisor approval',
+        );
+      }
+    }
+    onChanged();
+  } on OperatorTripException catch (e) {
+    if (context.mounted) AppFlash.error(context, e.message);
+  } finally {
+    setBusy?.call(false);
   }
 }
 
@@ -394,13 +445,37 @@ Future<String?> showEndTripReasonSheet(
   );
 }
 
-class _PendingRetripBanner extends StatelessWidget {
+class _PendingRetripBanner extends StatefulWidget {
   const _PendingRetripBanner({required this.retrip});
 
   final OperatorTripRetripRequest retrip;
 
   @override
+  State<_PendingRetripBanner> createState() => _PendingRetripBannerState();
+}
+
+class _PendingRetripBannerState extends State<_PendingRetripBanner> {
+  Timer? _timer;
+
+  @override
+  void initState() {
+    super.initState();
+    // Re-render so the "Expires in N min" countdown stays current.
+    _timer = Timer.periodic(const Duration(seconds: 30), (_) {
+      if (mounted) setState(() {});
+    });
+  }
+
+  @override
+  void dispose() {
+    _timer?.cancel();
+    super.dispose();
+  }
+
+  @override
   Widget build(BuildContext context) {
+    final retrip = widget.retrip;
+    final expiryLabel = retrip.expiryLabel();
     return Container(
       width: double.infinity,
       padding: const EdgeInsets.all(14),
@@ -426,12 +501,25 @@ class _PendingRetripBanner extends StatelessWidget {
                     color: CaptainTheme.strongText,
                   ),
                 ),
-                const SizedBox(height: 3),
-                Text(
-                  'Requested to end this trip with ${retrip.pendingTotal} stop(s) left. '
-                  'You can keep collecting while you wait.',
-                  style: TextStyle(fontSize: 12.5, color: CaptainTheme.mutedText, height: 1.35),
-                ),
+                if (expiryLabel.isNotEmpty) ...[
+                  const SizedBox(height: 6),
+                  Text(
+                    expiryLabel,
+                    style: TextStyle(
+                      color: retrip.remaining() == Duration.zero
+                          ? CaptainTheme.danger
+                          : CaptainTheme.gold,
+                      fontWeight: FontWeight.w800,
+                      fontSize: 12,
+                    ),
+                  ),
+                ],
+                // const SizedBox(height: 3),
+                // Text(
+                //   'Requested to end this trip with ${retrip.pendingTotal} stop(s) left. '
+                //   'You can keep collecting while you wait.',
+                //   style: TextStyle(fontSize: 12.5, color: CaptainTheme.mutedText, height: 1.35),
+                // ),
               ],
             ),
           ),

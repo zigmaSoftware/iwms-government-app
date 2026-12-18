@@ -231,6 +231,7 @@ class OperatorTripRetripRequest {
   final int pendingBinCount;
   final int pendingHouseholdCount;
   final DateTime? createdAt;
+  final DateTime? expiresAt;
 
   const OperatorTripRetripRequest({
     required this.uniqueId,
@@ -239,9 +240,23 @@ class OperatorTripRetripRequest {
     this.pendingBinCount = 0,
     this.pendingHouseholdCount = 0,
     this.createdAt,
+    this.expiresAt,
   });
 
   int get pendingTotal => pendingBinCount + pendingHouseholdCount;
+
+  Duration? remaining([DateTime? now]) {
+    if (expiresAt == null) return null;
+    final value = expiresAt!.difference(now ?? DateTime.now());
+    return value.isNegative ? Duration.zero : value;
+  }
+
+  String expiryLabel([DateTime? now]) {
+    final value = remaining(now);
+    if (value == null) return '';
+    if (value == Duration.zero) return 'Request expired - refresh to continue';
+    return 'Expires in ${(value.inSeconds / 60).ceil()} min';
+  }
 
   factory OperatorTripRetripRequest.fromJson(Map<String, dynamic> json) =>
       OperatorTripRetripRequest(
@@ -251,6 +266,7 @@ class OperatorTripRetripRequest {
         pendingBinCount: _parseInt(json['pending_bin_count']) ?? 0,
         pendingHouseholdCount: _parseInt(json['pending_household_count']) ?? 0,
         createdAt: _parseDate(json['created_at']),
+        expiresAt: _parseDate(json['expires_at']),
       );
 }
 
@@ -421,6 +437,17 @@ class OperatorTripProgress {
   final int collected;
   final int total;
   final int resolved;
+
+  /// Stops explicitly postponed (Collect Later / Skipped), as opposed to
+  /// collected or genuinely resolved-as-unavailable (Not Available).
+  ///
+  /// Server-computed because `collection_points`/`household_collections` are
+  /// no longer the full list once a trip has more than one page of stops —
+  /// this field is what lets `TripCompletionNudge` tell "everything truly
+  /// collected" apart from "resolved, but some carried over to a follow-up
+  /// trip" without needing every stop downloaded.
+  final int postponed;
+
   final bool completed;
 
   const OperatorTripProgress({
@@ -428,6 +455,7 @@ class OperatorTripProgress {
     required this.total,
     required this.resolved,
     required this.completed,
+    this.postponed = 0,
   });
 
   factory OperatorTripProgress.fromJson(Map<String, dynamic> json) {
@@ -436,6 +464,7 @@ class OperatorTripProgress {
       total: _parseInt(json['total']) ?? 0,
       resolved:
           _parseInt(json['resolved']) ?? _parseInt(json['collected']) ?? 0,
+      postponed: _parseInt(json['postponed']) ?? 0,
       completed: json['completed'] == true,
     );
   }
@@ -575,6 +604,16 @@ class OperatorTripToday {
   /// the backend, so the app's lock and the scan endpoint agree.
   bool get isFinished =>
       status.toLowerCase() == 'completed' || progress.completed;
+
+  /// True only once the backend has actually closed the assignment
+  /// (`status == 'Completed'`) — NOT `isFinished`/`progress.completed`,
+  /// which also goes true the moment every stop is merely resolved.
+  /// Ending a trip is now a driver-confirmed action (see
+  /// `TripCompletionNudge`) rather than something the backend does silently
+  /// the instant the last stop resolves, so a fully-resolved-but-not-yet-
+  /// ended trip must keep showing the End Trip control — gate on this, not
+  /// `isFinished`, wherever that matters (see `captain_home_tab.dart`).
+  bool get isClosed => status.toLowerCase() == 'completed';
 
   /// True once the driver has actually pressed start — as opposed to
   /// `status == 'In Progress'`, which a supervisor/admin action can also set.

@@ -36,7 +36,7 @@
 		<true/>
 	</dict>
 	<key>NSCameraUsageDescription</key>
-	<string>The camera is required to scan QR codes for operator waste collection.</string>
+	<string>The camera is used to scan QR codes and to take geotagged proof photos of waste collections, unavailable stops, and trip delays.</string>
 	<key>NSMicrophoneUsageDescription</key>
     <string>Required for video features</string>
 	<key>NSLocationWhenInUseUsageDescription</key>
@@ -84,6 +84,10 @@
 		<string>UIInterfaceOrientationPortraitUpsideDown</string>
 		<string>UIInterfaceOrientationLandscapeLeft</string>
 		<string>UIInterfaceOrientationLandscapeRight</string>
+	</array>
+	<key>UIBackgroundModes</key>
+	<array>
+		<string>remote-notification</string>
 	</array>
 </dict>
 </plist>
