@@ -19,6 +19,7 @@ import 'package:iwms_citizen_app/data/repositories/vehicle_repository.dart';
 import 'package:iwms_citizen_app/logic/vehicle_tracking/vehicle_bloc.dart';
 // --- End Vehicle Tracking Imports ---
 
+import 'package:iwms_citizen_app/data/repositories/trip_delay_repository.dart';
 import 'api_config.dart';
 
 final getIt = GetIt.instance;
@@ -74,6 +75,9 @@ Future<void> setupDI() async {
 );
 
   // --- Operator-mobile flow ---
+  getIt.registerLazySingleton<TripDelayRepository>(
+    () => TripDelayRepository(),
+  );
   getIt.registerLazySingleton<OperatorTripRepository>(
     () => OperatorTripRepository(),
   );

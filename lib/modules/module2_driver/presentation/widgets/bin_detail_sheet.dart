@@ -1,10 +1,15 @@
+import 'dart:io';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:get_it/get_it.dart';
 import 'package:geolocator/geolocator.dart';
+import 'package:image_picker/image_picker.dart';
 
 import 'package:iwms_citizen_app/data/models/operator_trip_models.dart';
 import 'package:iwms_citizen_app/data/repositories/operator_trip_repository.dart';
+import 'package:iwms_citizen_app/shared/services/collection_photo_proof_service.dart';
+import 'package:iwms_citizen_app/shared/widgets/collection_photo_permission_dialog.dart';
 import 'package:iwms_citizen_app/modules/module2_driver/presentation/theme/captain_theme.dart';
 
 /// Modal sheet for confirming a bin collection.
@@ -21,6 +26,9 @@ class BinDetailSheet extends StatefulWidget {
 }
 
 class _BinDetailSheetState extends State<BinDetailSheet> {
+  final ImagePicker _picker = ImagePicker();
+  final CollectionPhotoProofService _proofService =
+      const CollectionPhotoProofService();
   final TextEditingController _weightCtrl = TextEditingController();
   final TextEditingController _notesCtrl = TextEditingController();
 
@@ -122,15 +130,25 @@ class _BinDetailSheetState extends State<BinDetailSheet> {
       _errorMessage = null;
     });
 
-    final location = await _currentLocation();
+    // "Not available" needs a geotagged, watermarked photo as evidence.
+    CollectionPhotoProof? proof;
+    if (action == 'not_available') {
+      proof = await _captureNotAvailableProof();
+      if (proof == null) {
+        if (mounted) setState(() => _statusSubmitting = false);
+        return;
+      }
+    }
+    final location = proof == null ? await _currentLocation() : null;
     try {
       final result = await _repo.scanBin(
         binQr: widget.validation.bin.scanValue,
         action: action,
-        latitude: location?.latitude,
-        longitude: location?.longitude,
+        latitude: proof?.latitude ?? location?.latitude,
+        longitude: proof?.longitude ?? location?.longitude,
         notes: _notesCtrl.text.trim().isEmpty ? null : _notesCtrl.text.trim(),
         statusReason: reason.trim(),
+        evidenceImage: proof?.file,
       );
       if (!mounted) return;
       Navigator.of(context).pop(result);
@@ -146,6 +164,40 @@ class _BinDetailSheetState extends State<BinDetailSheet> {
         _statusSubmitting = false;
         _errorMessage = 'Could not save status. Please try again.';
       });
+    }
+  }
+
+  Future<CollectionPhotoProof?> _captureNotAvailableProof() async {
+    FocusManager.instance.primaryFocus?.unfocus();
+    await Future<void>.delayed(const Duration(milliseconds: 120));
+    try {
+      await _proofService.ensureCaptureReady();
+      final captured = await _picker.pickImage(
+        source: ImageSource.camera,
+        imageQuality: 88,
+        maxWidth: 1920,
+        maxHeight: 1920,
+      );
+      if (captured == null) return null;
+      final assignmentId =
+          widget.validation.assignment['unique_id']?.toString();
+      return _proofService.stamp(
+        source: File(captured.path),
+        wasteType:
+            '${widget.validation.bin.wasteType?.name ?? 'BIN'} - NOT AVAILABLE',
+        stopLabel: widget.validation.collectionPoint.name,
+        assignmentId: assignmentId,
+      );
+    } on CollectionPhotoProofException catch (e) {
+      if (mounted) await handleCollectionPhotoProofFailure(context, e);
+      return null;
+    } catch (_) {
+      if (mounted) {
+        setState(() {
+          _errorMessage = 'Could not prepare the photo. Please retake it.';
+        });
+      }
+      return null;
     }
   }
 

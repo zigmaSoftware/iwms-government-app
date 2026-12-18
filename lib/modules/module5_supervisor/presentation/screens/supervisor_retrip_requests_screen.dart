@@ -1,7 +1,9 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 
-import 'package:iwms_citizen_app/modules/module5_supervisor/data/supervisor_models.dart';
-import 'package:iwms_citizen_app/modules/module5_supervisor/data/supervisor_repository.dart';
+import 'package:iwms_citizen_app/data/models/trip_retrip_models.dart';
+import 'package:iwms_citizen_app/data/repositories/trip_retrip_repository.dart';
 import 'package:iwms_citizen_app/modules/module5_supervisor/presentation/screens/supervisor_retrip_review_screen.dart';
 import 'package:iwms_citizen_app/modules/module5_supervisor/presentation/theme/supervisor_theme.dart';
 import 'package:iwms_citizen_app/modules/module5_supervisor/presentation/widgets/supervisor_state_views.dart';
@@ -11,17 +13,12 @@ import 'package:iwms_citizen_app/modules/module5_supervisor/presentation/widgets
 /// `trip_lifecycle_control.dart` on the driver side and
 /// `app/services/retrip_service.py` on the backend). Reachable from the
 /// Dashboard's "Re-Trips" quick-action tile; tapping a card pushes
-/// [SupervisorRetripReviewScreen], the same decision flow the push
-/// notification opens.
+/// [SupervisorRetripReviewScreen], the same decision flow the Trips screen's
+/// pinned panel opens.
 ///
-/// Before this screen existed, that review screen was reachable ONLY from a
-/// Re-Trip push notification — a supervisor who missed or dismissed the
-/// notification had no way back to a pending request, so the requests simply
-/// sat unanswered and the driver waited. This is the standing entry point.
-///
-/// Deliberately separate from the Breakdowns screen — a Re-Trip request and a
-/// vehicle breakdown report are different features that just happen to share
-/// the same approve/reject shape.
+/// Deliberately separate from [SupervisorBreakdownsScreen] — a Re-Trip
+/// request and a vehicle breakdown report are different features that just
+/// happen to share the same approve/reject shape.
 class SupervisorRetripRequestsScreen extends StatefulWidget {
   const SupervisorRetripRequestsScreen({super.key});
 
@@ -32,16 +29,26 @@ class SupervisorRetripRequestsScreen extends StatefulWidget {
 
 class _SupervisorRetripRequestsScreenState
     extends State<SupervisorRetripRequestsScreen> {
-  final SupervisorRepository _repo = SupervisorRepository();
+  final TripRetripRepository _repo = TripRetripRepository();
 
   bool _loading = true;
   String? _error;
-  List<SupervisorRetripRequest> _requests = const [];
+  List<TripRetripRequest> _requests = const [];
+  Timer? _deadlineTimer;
 
   @override
   void initState() {
     super.initState();
     _load();
+    _deadlineTimer = Timer.periodic(const Duration(seconds: 30), (_) {
+      if (mounted) setState(() {});
+    });
+  }
+
+  @override
+  void dispose() {
+    _deadlineTimer?.cancel();
+    super.dispose();
   }
 
   Future<void> _load() async {
@@ -50,9 +57,7 @@ class _SupervisorRetripRequestsScreenState
       _error = null;
     });
     try {
-      // Empty status = every request, not just Pending: a supervisor checking
-      // back wants to see what they already approved/rejected today too.
-      final requests = await _repo.fetchRetripRequests(status: '');
+      final requests = await _repo.fetchRequests(status: '');
       if (!mounted) return;
       setState(() {
         _requests = requests;
@@ -67,7 +72,7 @@ class _SupervisorRetripRequestsScreenState
     }
   }
 
-  Future<void> _openReview(SupervisorRetripRequest r) async {
+  Future<void> _openReview(TripRetripRequest r) async {
     final result = await SupervisorRetripReviewScreen.push(context, r);
     if (result == true) await _load();
   }
@@ -117,7 +122,7 @@ class _SupervisorRetripRequestsScreenState
 class _RetripCard extends StatelessWidget {
   const _RetripCard({required this.request, required this.onTap});
 
-  final SupervisorRetripRequest request;
+  final TripRetripRequest request;
   final VoidCallback onTap;
 
   Color get _statusColor {
@@ -126,6 +131,8 @@ class _RetripCard extends StatelessWidget {
         return SupervisorTheme.success;
       case 'REJECTED':
         return SupervisorTheme.danger;
+      case 'EXPIRED':
+        return SupervisorTheme.mutedText;
       default:
         return SupervisorTheme.warning;
     }
@@ -194,12 +201,23 @@ class _RetripCard extends StatelessWidget {
               ),
               const SizedBox(height: 4),
               Text(
-                // Live count, not the driver's snapshot — a colleague may have
-                // collected one of these stops since the request was raised.
-                '${request.areaName} — ${request.livePendingTotal} stop(s) left',
+                '${request.areaName} — ${request.pendingTotal} stop(s) left',
                 style: const TextStyle(
                     fontSize: 12.5, color: SupervisorTheme.mutedText),
               ),
+              if (request.expiryLabel().isNotEmpty) ...[
+                const SizedBox(height: 5),
+                Text(
+                  request.expiryLabel(),
+                  style: TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w800,
+                    color: request.isExpired || request.isLocallyExpired
+                        ? SupervisorTheme.danger
+                        : SupervisorTheme.warning,
+                  ),
+                ),
+              ],
               if (request.requestedByName.isNotEmpty) ...[
                 const SizedBox(height: 8),
                 Text(

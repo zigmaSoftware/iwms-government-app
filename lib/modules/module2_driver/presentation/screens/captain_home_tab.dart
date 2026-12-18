@@ -117,8 +117,14 @@ class _CaptainHomeTabState extends State<CaptainHomeTab> {
         : widget.trips
             .indexWhere((t) => t.assignmentUniqueId == _selectedTripId);
 
-    final targetIndex =
-        newIndex != -1 ? newIndex : _selected.clamp(0, widget.trips.length - 1);
+    final nextTrip = firstWorkableTrip(widget.trips);
+    final targetIndex = newIndex != -1 &&
+            !{'completed', 'cancelled'}
+                .contains(widget.trips[newIndex].status.toLowerCase())
+        ? newIndex
+        : nextTrip == null
+            ? 0
+            : widget.trips.indexOf(nextTrip);
 
     if (targetIndex != _selected) {
       _selected = targetIndex;
@@ -2218,7 +2224,8 @@ class _HouseholdTile extends StatelessWidget {
 
   void _showBreakdown(BuildContext context) {
     final rows = stop.wasteBreakdown
-        .map((e) => WasteBreakdownRow(wasteType: e.wasteType, weightKg: e.weightKg))
+        .map((e) =>
+            WasteBreakdownRow(wasteType: e.wasteType, weightKg: e.weightKg))
         .toList();
     // A legacy collection with no per-type split recorded still has the
     // combined total — fall back to a single "Waste Collected" row rather

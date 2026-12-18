@@ -11,10 +11,14 @@ class NotificationController extends ChangeNotifier {
   final List<CitizenAlert> alerts = [];
   bool hasUnread = false;
 
-  void addAlert(CitizenAlert alert) {
+  /// Adds [alert] to the in-app bell list. Pass
+  /// `showSystemNotification: false` when the OS banner was already shown by
+  /// someone else (e.g. a foreground FCM push), to avoid a duplicate banner.
+  void addAlert(CitizenAlert alert, {bool showSystemNotification = true}) {
     alerts.insert(0, alert);
     hasUnread = true;
     notifyListeners();
+    if (!showSystemNotification) return;
     _service.showCollectorNearbyNotification(
       title: alert.title,
       message: alert.message,

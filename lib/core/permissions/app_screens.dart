@@ -29,8 +29,7 @@ class AppScreens {
   static const supervisorProfile = 'supervisor.profile';
 
   // ---- Driver ----
-  // No `driver.delays` here: this backend registers no trip-delay-reports
-  // route, so there is nothing to gate on. Add it alongside the backend route.
+  static const driverDelays = 'driver.delays';
   static const driverTrips = 'driver.trips';
   static const driverHouseholds = 'driver.households';
   static const driverBins = 'driver.bins';

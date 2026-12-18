@@ -10,7 +10,11 @@ import 'package:iwms_citizen_app/shared/widgets/keyboard_safe_bottom_sheet.dart'
 /// approval — reachable from the Dashboard's "Breakdowns" quick-action tile
 /// and from the header bell icon.
 class SupervisorBreakdownsScreen extends StatefulWidget {
-  const SupervisorBreakdownsScreen({super.key});
+  const SupervisorBreakdownsScreen({super.key, this.breakdownId});
+
+  /// Show only this report — used when a trip card's alert opens the exact
+  /// breakdown to review.
+  final String? breakdownId;
 
   @override
   State<SupervisorBreakdownsScreen> createState() =>
@@ -38,7 +42,10 @@ class _SupervisorBreakdownsScreenState
       _error = null;
     });
     try {
-      final reports = await _repo.fetchBreakdowns();
+      final all = await _repo.fetchBreakdowns();
+      final id = widget.breakdownId;
+      final reports =
+          id == null ? all : all.where((r) => r.uniqueId == id).toList();
       if (!mounted) return;
       setState(() {
         _reports = reports;
@@ -121,7 +128,8 @@ class _SupervisorBreakdownsScreenState
       appBar: AppBar(
         backgroundColor: SupervisorTheme.primary,
         foregroundColor: Colors.white,
-        title: const Text('Breakdowns'),
+        title: Text(
+            widget.breakdownId == null ? 'Breakdowns' : 'Vehicle breakdown'),
       ),
       body: _body(),
     );
@@ -455,13 +463,27 @@ class _ReplacementPlanSheetState extends State<_ReplacementPlanSheet> {
       _loadError = null;
     });
     try {
-      final today = DateTime.now();
+      // Use the breakdown's own trip date, not "today" — a breakdown
+      // reported for a past/future-scheduled trip must check availability
+      // against that trip's date, not whenever the supervisor happens to
+      // open this sheet.
+      final parsedTripDate = DateTime.tryParse(widget.report.tripDate);
+      final tripDate = parsedTripDate ?? DateTime.now();
       final results = await Future.wait([
-        widget.repo.fetchAvailableVehicles(today),
-        widget.repo
-            .fetchAvailableStaff(today, VehicleBreakdownRepository.driverRole),
+        widget.repo.fetchAvailableVehicles(
+          tripDate,
+          excludeId: widget.report.uniqueId,
+        ),
         widget.repo.fetchAvailableStaff(
-            today, VehicleBreakdownRepository.operatorRole),
+          tripDate,
+          VehicleBreakdownRepository.driverRole,
+          tripAssignmentId: widget.report.tripAssignmentId,
+        ),
+        widget.repo.fetchAvailableStaff(
+          tripDate,
+          VehicleBreakdownRepository.operatorRole,
+          tripAssignmentId: widget.report.tripAssignmentId,
+        ),
       ]);
       if (!mounted) return;
       setState(() {
@@ -498,6 +520,7 @@ class _ReplacementPlanSheetState extends State<_ReplacementPlanSheet> {
         replacementVehicleId: _replacementVehicleId!,
         replacementDriverId: _replacementDriverId!,
         replacementOperatorId: _replacementOperatorId!,
+        collectionPointIds: widget.report.pendingCollectionPointIds,
       );
       if (!mounted) return;
       Navigator.of(context).pop(true);

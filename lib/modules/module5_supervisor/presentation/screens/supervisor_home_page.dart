@@ -4,15 +4,19 @@ import 'package:flutter/material.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 
 import 'package:iwms_citizen_app/core/api_config.dart';
+import 'package:iwms_citizen_app/core/di.dart';
+import 'package:iwms_citizen_app/data/repositories/auth_repository.dart';
 import 'package:iwms_citizen_app/core/push/push_notification_service.dart';
 import 'package:iwms_citizen_app/core/ui/app_flash.dart';
 import 'package:iwms_citizen_app/data/models/staff_notification_models.dart';
 import 'package:iwms_citizen_app/data/repositories/staff_notification_repository.dart';
+import 'package:iwms_citizen_app/data/repositories/trip_retrip_repository.dart';
 import 'package:iwms_citizen_app/data/repositories/vehicle_breakdown_repository.dart';
 import 'package:iwms_citizen_app/modules/module1_citizen/citizen/map.dart';
 import 'package:iwms_citizen_app/modules/module5_supervisor/data/supervisor_models.dart';
 import 'package:iwms_citizen_app/modules/module5_supervisor/data/supervisor_grievance_repository.dart';
 import 'package:iwms_citizen_app/modules/module5_supervisor/data/supervisor_repository.dart';
+import 'package:iwms_citizen_app/modules/module5_supervisor/presentation/screens/supervisor_delay_review_screen.dart';
 import 'package:iwms_citizen_app/modules/module5_supervisor/presentation/screens/supervisor_history_screen.dart';
 import 'package:iwms_citizen_app/modules/module5_supervisor/presentation/screens/supervisor_retrip_requests_screen.dart';
 import 'package:iwms_citizen_app/modules/module5_supervisor/presentation/screens/supervisor_retrip_review_screen.dart';
@@ -30,6 +34,7 @@ import 'package:iwms_citizen_app/modules/module5_supervisor/presentation/widgets
 import 'package:iwms_citizen_app/modules/module5_supervisor/presentation/widgets/supervisor_header.dart';
 import 'package:iwms_citizen_app/modules/module5_supervisor/presentation/widgets/supervisor_state_views.dart';
 import 'package:iwms_citizen_app/modules/module5_supervisor/presentation/widgets/supervisor_visuals.dart';
+import 'package:iwms_citizen_app/modules/module5_supervisor/presentation/widgets/supervisor_today_operations.dart';
 import 'package:iwms_citizen_app/modules/module5_supervisor/presentation/widgets/supervisor_waste_summary_cards.dart';
 import 'package:iwms_citizen_app/shared/widgets/staff_notifications_screen.dart';
 
@@ -68,6 +73,9 @@ class _SupervisorHomePageState extends State<SupervisorHomePage> {
   int _pendingBreakdownCount = 0;
   int _pendingRetripCount = 0;
   int _unreadNotificationCount = 0;
+  /// The supervisor's own area from their login scope (e.g. "Anthiyur
+  /// Panchayat") — shown in the header until today's trips name the areas.
+  String _scopeAreaLabel = '';
   final StaffNotificationRepository _notificationRepo =
       StaffNotificationRepository();
   final VehicleBreakdownRepository _breakdownRepo =
@@ -81,9 +89,44 @@ class _SupervisorHomePageState extends State<SupervisorHomePage> {
     _loadPendingBreakdownCount();
     _loadPendingRetripCount();
     _loadUnreadNotificationCount();
+    _loadScopeAreaLabel();
     unawaited(PushNotificationService.instance.initAndRegister(
       registerUrl: ApiConfig.registerStaffFcmToken,
     ));
+    _pushSub = PushNotificationService.instance.events.listen(_onPush);
+  }
+
+  StreamSubscription<Map<String, dynamic>>? _pushSub;
+
+  Future<void> _loadScopeAreaLabel() async {
+    try {
+      final user = await getIt<AuthRepository>().getAuthenticatedUser();
+      final label = user?.geoScope?.label ?? '';
+      if (mounted && label.isNotEmpty) {
+        setState(() => _scopeAreaLabel = label);
+      }
+    } catch (_) {
+      // Header falls back to its default text.
+    }
+  }
+
+  @override
+  void dispose() {
+    _pushSub?.cancel();
+    super.dispose();
+  }
+
+  /// A foreground push for something this dashboard counts (Re-Trip
+  /// requests, breakdowns, the bell) makes those counters stale — reload
+  /// them. The trips themselves are refreshed by the shell
+  /// (`MainSupervisorTabBar`).
+  void _onPush(Map<String, dynamic> data) {
+    if (!mounted) return;
+    final type = data['type']?.toString() ?? '';
+    if (type.isEmpty) return;
+    _loadUnreadNotificationCount();
+    if (type.startsWith('RETRIP_')) _loadPendingRetripCount();
+    if (type.startsWith('VEHICLE_')) _loadPendingBreakdownCount();
   }
 
   Future<void> _loadPendingBreakdownCount() async {
@@ -98,7 +141,7 @@ class _SupervisorHomePageState extends State<SupervisorHomePage> {
   Future<void> _loadPendingRetripCount() async {
     try {
       final requests =
-          await SupervisorRepository().fetchRetripRequests(status: 'Pending');
+          await TripRetripRepository().fetchRequests(status: 'Pending');
       if (!mounted) return;
       setState(() => _pendingRetripCount = requests.length);
     } catch (_) {}
@@ -123,9 +166,17 @@ class _SupervisorHomePageState extends State<SupervisorHomePage> {
     _loadUnreadNotificationCount();
   }
 
-  /// Deep link a tapped notification to the screen that can act on it.
-  /// Currently only Re-Trip requests are actionable for a supervisor.
+  /// Deep link a tapped notification to the screen that can act on it:
+  /// Re-Trip requests and driver-reported trip delays.
   Future<bool> _openNotificationTarget(StaffNotification n) async {
+    if (n.notificationType == 'TRIP_DELAY_REPORTED') {
+      final reportId = n.data['delay_report_id']?.toString() ?? '';
+      if (reportId.isEmpty) return false;
+      final bloc = context.read<SupervisorBloc>();
+      final changed = await SupervisorDelayReviewScreen.push(context, reportId);
+      if (changed == true) bloc.add(const SupervisorRefreshRequested());
+      return true;
+    }
     if (!n.notificationType.startsWith('RETRIP_')) return false;
 
     final requestId = n.data['retrip_request_id']?.toString();
@@ -175,7 +226,9 @@ class _SupervisorHomePageState extends State<SupervisorHomePage> {
                 name: widget.name,
                 empId: widget.empId,
                 onLogout: widget.onLogout,
-                zoneLabel: state.scopeLabel,
+                zoneLabel: state.scopeLabel.isNotEmpty
+                    ? state.scopeLabel
+                    : _scopeAreaLabel,
                 zoneCount: state.scope.zoneIds.length,
                 onNotificationsTap: _openNotifications,
                 unreadNotificationCount: _unreadNotificationCount,
@@ -217,7 +270,7 @@ class _SupervisorHomePageState extends State<SupervisorHomePage> {
     return RefreshIndicator(
       color: SupervisorTheme.accent,
       onRefresh: () async {
-        context.read<SupervisorBloc>().add(const SupervisorRefreshRequested());
+        await context.read<SupervisorBloc>().refresh();
         await _loadGrievanceCount();
         await _loadHierarchyCounts();
         // Without this the Re-Trips badge would keep showing the count from
@@ -232,6 +285,13 @@ class _SupervisorHomePageState extends State<SupervisorHomePage> {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
+              SupervisorTodayOperations(
+                updatedAt: state.updatedAt,
+                assignments: state.assignments,
+                onChanged: () => context.read<SupervisorBloc>().refresh(),
+                onOpenTrips: widget.onOpenTrips,
+              ),
+              const SizedBox(height: 18),
               const SupervisorWasteSummaryCards(),
               const SizedBox(height: 18),
               const Text(

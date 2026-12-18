@@ -173,7 +173,8 @@ class DriverHomePage extends StatefulWidget {
   State<DriverHomePage> createState() => _DriverHomePageState();
 }
 
-class _DriverHomePageState extends State<DriverHomePage> {
+class _DriverHomePageState extends State<DriverHomePage>
+    with WidgetsBindingObserver {
   _DriverTab _activeTab = _DriverTab.home;
   late final OperatorTripRepository _tripRepository;
   final MapController _mapController = MapController();
@@ -195,6 +196,8 @@ class _DriverHomePageState extends State<DriverHomePage> {
   LatLng? _staticDriverLocation;
   bool _loadingCustomers = true;
   bool _loadingAssignments = true;
+  int _assignmentLoadId = 0;
+  Timer? _assignmentRefreshTimer;
   bool _loadingTrip = false;
   String? _customerError;
   String? _assignmentError;
@@ -202,10 +205,35 @@ class _DriverHomePageState extends State<DriverHomePage> {
   final StaffNotificationRepository _notificationRepository =
       StaffNotificationRepository();
   int _unreadNotificationCount = 0;
+  StreamSubscription<Map<String, dynamic>>? _pushEvents;
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    _assignmentRefreshTimer = Timer.periodic(const Duration(seconds: 30), (_) {
+      if (mounted &&
+          !_loadingAssignments &&
+          WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed &&
+          (ModalRoute.of(context)?.isCurrent ?? false)) {
+        _loadAssignmentsForDriver(silent: true);
+      }
+    });
+    // Foreground pushes that change today's work — a customer tapping "I'm
+    // home now" (`customer_available`), a supervisor marking/restoring a
+    // no-collection day, or a newly assigned trip — reload the assignments
+    // and the unread badge straight away instead of waiting for a pull.
+    _pushEvents = PushNotificationService.instance.events.listen((data) {
+      if (!mounted) return;
+      final type = data['type'];
+      if (data['event'] == 'customer_available' ||
+          type == 'NO_COLLECTION_TODAY' ||
+          type == 'COLLECTION_RESTORED' ||
+          type == 'TRIP_ASSIGNED') {
+        _loadAssignmentsForDriver();
+        _refreshUnreadNotificationCount();
+      }
+    });
     // Hydrate the persisted light/dark choice before first paint settles.
     CaptainThemeStore.load();
     // Hydrate the persisted Household/Bin collection mode.
@@ -229,6 +257,21 @@ class _DriverHomePageState extends State<DriverHomePage> {
       (_) => _centerOnDriver(GammaGeofenceConfig.center),
     );
     _loadAssignmentsForDriver();
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _assignmentRefreshTimer?.cancel();
+    _pushEvents?.cancel();
+    super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed && mounted) {
+      _loadAssignmentsForDriver(silent: true);
+    }
   }
 
   Future<void> _refreshUnreadNotificationCount() async {
@@ -271,6 +314,8 @@ class _DriverHomePageState extends State<DriverHomePage> {
   }
 
   bool _tripMatchesMode(OperatorTripToday trip, CollectionMode mode) {
+    final status = trip.status.trim().toLowerCase();
+    if (status == 'completed' || status == 'cancelled') return false;
     return mode == CollectionMode.household
         ? trip.isHousehold
         : !trip.isHousehold;
@@ -523,15 +568,19 @@ class _DriverHomePageState extends State<DriverHomePage> {
     );
   }
 
-  Future<void> _loadAssignmentsForDriver() async {
-    setState(() {
-      _loadingCustomers = true;
-      _loadingAssignments = true;
-      _loadingTrip = true;
-      _customerError = null;
-      _assignmentError = null;
-      _tripError = null;
-    });
+  Future<void> _loadAssignmentsForDriver({bool silent = false}) async {
+    if (!mounted) return;
+    final loadId = ++_assignmentLoadId;
+    if (!silent) {
+      setState(() {
+        _loadingCustomers = true;
+        _loadingAssignments = true;
+        _loadingTrip = true;
+        _customerError = null;
+        _assignmentError = null;
+        _tripError = null;
+      });
+    }
 
     try {
       final authState = context.read<AuthBloc>().state;
@@ -603,10 +652,17 @@ class _DriverHomePageState extends State<DriverHomePage> {
       // History list (completed / cancelled past trips) is still backed by
       // trip-history, but it no longer decides the active trip or feeds the
       // header carousel.
-      final history = await _tripRepository.fetchHistory(
-        from: today.subtract(const Duration(days: 45)),
-        to: today.add(const Duration(days: 1)),
-      );
+      // A failed history request must not discard today's fresh statuses.
+      List<OperatorTripHistorySummary> history;
+      try {
+        history = await _tripRepository.fetchHistory(
+          from: today.subtract(const Duration(days: 45)),
+          to: today.add(const Duration(days: 1)),
+        );
+      } catch (_) {
+        history = _historyAssignments;
+      }
+      if (!mounted || loadId != _assignmentLoadId) return;
       final activeAssignmentId = todayTrip?.assignmentUniqueId;
       final historyAssignments = history
           .where((trip) => trip.assignmentUniqueId != activeAssignmentId)
@@ -647,6 +703,7 @@ class _DriverHomePageState extends State<DriverHomePage> {
       });
       _applyCollectionModeState(CollectionModeStore.mode.value);
     } catch (e) {
+      if (!mounted || loadId != _assignmentLoadId) return;
       setState(() {
         _loadingCustomers = false;
         _loadingAssignments = false;
@@ -2233,8 +2290,6 @@ class _HomeTabState extends State<_HomeTab> with TickerProviderStateMixin {
         : (nextCustomer.sequence > 0
             ? nextCustomer.sequence - 1
             : _customers.indexWhere((c) => c.id == nextCustomer.id));
-    final bottomInset = MediaQuery.viewPaddingOf(context).bottom;
-    final bottomOverlayOffset = kCaptainMapBottomOverlayOffset + bottomInset;
     // The map now carries ONLY the next-collection-point card (the daily
     // assignment carousel was removed to declutter the view); controls sit
     // just below it, or at the top when there's no next stop.
@@ -2458,25 +2513,11 @@ class _HomeTabState extends State<_HomeTab> with TickerProviderStateMixin {
               ),
             ),
 
-          // Navigation action tray
-          // Navigation action tray
-          if (navigationCustomer != null)
-            Positioned(
-              left: 0,
-              right: 0,
-              bottom: bottomOverlayOffset,
-              child: AnimatedContainer(
-                duration: _kNavigationTransitionDuration,
-                curve: Curves.easeInOut,
-                height: 120,
-                child: _NavigationActionCard(
-                  customer: navigationCustomer,
-                  distance: _getDistanceToCustomer(navigationCustomer),
-                  onComplete: () => _handleCollect(navigationCustomer),
-                  onSkip: () => _handleSkip(navigationCustomer),
-                ),
-              ),
-            ),
+          // Collect/skip is intentionally NOT offered from the map — that
+          // flow lives on the home tab (CaptainHomeTab's
+          // showHouseholdActionSheet/HouseholdCollectSheet) and the QR
+          // scanner only. The map is navigation-only: driver/house/trip-stop
+          // markers, route line, and the "stop navigation" header above.
 
           // Bottom customer carousel - compact design
           // Positioned(
@@ -2761,146 +2802,6 @@ class _NavigationHeader extends StatelessWidget {
                 ],
               ),
             ],
-          ],
-        ),
-      ),
-    );
-  }
-}
-
-class _NavigationActionCard extends StatelessWidget {
-  const _NavigationActionCard({
-    required this.customer,
-    required this.distance,
-    required this.onComplete,
-    required this.onSkip,
-  });
-
-  final _DriverAssignmentStop customer;
-  final String distance;
-  final VoidCallback onComplete;
-  final VoidCallback onSkip;
-
-  @override
-  Widget build(BuildContext context) {
-    final displayName = customer.customerName?.trim().isNotEmpty == true
-        ? customer.customerName!
-        : customer.wardName;
-    final isDone = customer.status == _CustomerStatus.collected ||
-        customer.status == _CustomerStatus.skipped;
-
-    return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 16),
-      child: CaptainGlassCard(
-        padding: const EdgeInsets.all(12),
-        child: Row(
-          children: [
-            Container(
-              width: 36,
-              height: 36,
-              decoration: BoxDecoration(
-                shape: BoxShape.circle,
-                gradient: CaptainTheme.accentGradient,
-              ),
-              alignment: Alignment.center,
-              child: Text(
-                displayName[0].toUpperCase(),
-                style: const TextStyle(
-                  fontWeight: FontWeight.w800,
-                  color: Colors.white,
-                  fontSize: 14,
-                ),
-              ),
-            ),
-            const SizedBox(width: 10),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    displayName,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      fontWeight: FontWeight.w800,
-                      fontSize: 13,
-                      color: CaptainTheme.strongText,
-                    ),
-                  ),
-                  const SizedBox(height: 2),
-                  Text(
-                    distance,
-                    style: TextStyle(
-                      color: CaptainTheme.mutedText,
-                      fontSize: 11,
-                      fontWeight: FontWeight.w600,
-                    ),
-                  ),
-                  const SizedBox(height: 2),
-                  Text(
-                    customer.shift.replaceAll('_', ' ').toUpperCase(),
-                    style: TextStyle(
-                      color: CaptainTheme.mutedText.withValues(alpha: 0.8),
-                      fontSize: 10,
-                      fontWeight: FontWeight.w600,
-                    ),
-                  ),
-                ],
-              ),
-            ),
-            const SizedBox(width: 8),
-            Column(
-              children: [
-                SizedBox(
-                  height: 32,
-                  child: ElevatedButton(
-                    onPressed: isDone ? null : onComplete,
-                    style: ElevatedButton.styleFrom(
-                      padding: const EdgeInsets.symmetric(horizontal: 12),
-                      backgroundColor: isDone
-                          ? CaptainTheme.mutedText.withValues(alpha: 0.3)
-                          : CaptainTheme.success,
-                      foregroundColor: Colors.white,
-                      shape: RoundedRectangleBorder(
-                        borderRadius: BorderRadius.circular(8),
-                      ),
-                    ),
-                    child: Text(
-                      'Done',
-                      style: TextStyle(
-                        fontSize: 10,
-                        fontWeight: FontWeight.w700,
-                        color: isDone ? CaptainTheme.mutedText : Colors.white,
-                      ),
-                    ),
-                  ),
-                ),
-                const SizedBox(height: 6),
-                SizedBox(
-                  height: 28,
-                  child: OutlinedButton(
-                    onPressed: isDone ? null : onSkip,
-                    style: OutlinedButton.styleFrom(
-                      padding: const EdgeInsets.symmetric(horizontal: 12),
-                      side: BorderSide(
-                        color: CaptainTheme.hairline,
-                      ),
-                      shape: RoundedRectangleBorder(
-                        borderRadius: BorderRadius.circular(8),
-                      ),
-                    ),
-                    child: Text(
-                      'Skip',
-                      style: TextStyle(
-                        fontSize: 10,
-                        fontWeight: FontWeight.w700,
-                        color: CaptainTheme.strongText,
-                      ),
-                    ),
-                  ),
-                ),
-              ],
-            ),
           ],
         ),
       ),
@@ -4414,7 +4315,6 @@ class _MapButton extends StatelessWidget {
     );
   }
 }
-
 
 /// Shown in place of a tab's real content when the signed-in driver has not
 /// been granted the screen behind it. The nav slot itself always stays —

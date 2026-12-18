@@ -231,6 +231,7 @@ class OperatorTripRetripRequest {
   final int pendingBinCount;
   final int pendingHouseholdCount;
   final DateTime? createdAt;
+  final DateTime? expiresAt;
 
   const OperatorTripRetripRequest({
     required this.uniqueId,
@@ -239,9 +240,23 @@ class OperatorTripRetripRequest {
     this.pendingBinCount = 0,
     this.pendingHouseholdCount = 0,
     this.createdAt,
+    this.expiresAt,
   });
 
   int get pendingTotal => pendingBinCount + pendingHouseholdCount;
+
+  Duration? remaining([DateTime? now]) {
+    if (expiresAt == null) return null;
+    final value = expiresAt!.difference(now ?? DateTime.now());
+    return value.isNegative ? Duration.zero : value;
+  }
+
+  String expiryLabel([DateTime? now]) {
+    final value = remaining(now);
+    if (value == null) return '';
+    if (value == Duration.zero) return 'Request expired - refresh to continue';
+    return 'Expires in ${(value.inSeconds / 60).ceil()} min';
+  }
 
   factory OperatorTripRetripRequest.fromJson(Map<String, dynamic> json) =>
       OperatorTripRetripRequest(
@@ -251,6 +266,7 @@ class OperatorTripRetripRequest {
         pendingBinCount: _parseInt(json['pending_bin_count']) ?? 0,
         pendingHouseholdCount: _parseInt(json['pending_household_count']) ?? 0,
         createdAt: _parseDate(json['created_at']),
+        expiresAt: _parseDate(json['expires_at']),
       );
 }
 

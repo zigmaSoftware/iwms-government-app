@@ -1,5 +1,9 @@
+import 'dart:async';
+
 import 'package:flutter_bloc/flutter_bloc.dart';
 
+import 'package:iwms_citizen_app/data/models/trip_retrip_models.dart';
+import 'package:iwms_citizen_app/data/repositories/trip_retrip_repository.dart';
 import 'package:iwms_citizen_app/modules/module5_supervisor/data/supervisor_models.dart';
 import 'package:iwms_citizen_app/modules/module5_supervisor/data/supervisor_repository.dart';
 
@@ -18,7 +22,12 @@ class SupervisorLoadRequested extends SupervisorEvent {
 
 /// Pull-to-refresh / FAB refresh — re-fetch assignments for the loaded scope.
 class SupervisorRefreshRequested extends SupervisorEvent {
-  const SupervisorRefreshRequested();
+  const SupervisorRefreshRequested({this.completer});
+
+  /// Completed once the refresh finished (successfully or not) — lets
+  /// [SupervisorBloc.refresh] callers await it (pull-to-refresh, no-collection
+  /// changes on the home page).
+  final Completer<void>? completer;
 }
 
 // ============================================================
@@ -37,9 +46,13 @@ class SupervisorState {
   /// Drivers waiting on this supervisor to decide whether the leftover stops
   /// of a cut-short trip carry over to a new one. Drives the pinned banner in
   /// the Trips tab and the badge on its bottom-nav slot.
-  final List<SupervisorRetripRequest> retripRequests;
+  final List<TripRetripRequest> retripRequests;
 
   final String? errorMessage;
+
+  /// When the last successful load finished. Widgets that keep their own
+  /// data (e.g. the home page's today operations) reload when this changes.
+  final DateTime? updatedAt;
 
   const SupervisorState({
     this.status = SupervisorStatus.initial,
@@ -49,6 +62,7 @@ class SupervisorState {
     this.alerts = const [],
     this.retripRequests = const [],
     this.errorMessage,
+    this.updatedAt,
   });
 
   SupervisorState copyWith({
@@ -57,8 +71,9 @@ class SupervisorState {
     List<SupervisorAssignment>? assignments,
     SupervisorKpis? kpis,
     List<SupervisorAlert>? alerts,
-    List<SupervisorRetripRequest>? retripRequests,
+    List<TripRetripRequest>? retripRequests,
     String? errorMessage,
+    DateTime? updatedAt,
   }) {
     return SupervisorState(
       status: status ?? this.status,
@@ -68,11 +83,12 @@ class SupervisorState {
       alerts: alerts ?? this.alerts,
       retripRequests: retripRequests ?? this.retripRequests,
       errorMessage: errorMessage,
+      updatedAt: updatedAt ?? this.updatedAt,
     );
   }
 
   /// Only the still-undecided requests — the ones the supervisor must act on.
-  List<SupervisorRetripRequest> get pendingRetripRequests =>
+  List<TripRetripRequest> get pendingRetripRequests =>
       retripRequests.where((r) => r.isPending).toList();
 
   List<SupervisorAssignment> get inProgress =>
@@ -113,12 +129,29 @@ class SupervisorState {
 
 class SupervisorBloc extends Bloc<SupervisorEvent, SupervisorState> {
   final SupervisorRepository _repo;
+  final TripRetripRepository _retripRepo;
 
-  SupervisorBloc({required SupervisorRepository repository})
-      : _repo = repository,
+  SupervisorBloc({
+    required SupervisorRepository repository,
+    TripRetripRepository? retripRepository,
+  })  : _repo = repository,
+        _retripRepo = retripRepository ?? TripRetripRepository(),
         super(const SupervisorState()) {
     on<SupervisorLoadRequested>(_onLoad);
-    on<SupervisorRefreshRequested>(_onRefresh);
+    on<SupervisorRefreshRequested>((event, emit) async {
+      try {
+        await _onRefresh(event, emit);
+      } finally {
+        event.completer?.complete();
+      }
+    });
+  }
+
+  /// Refresh and wait for it to finish.
+  Future<void> refresh() {
+    final completer = Completer<void>();
+    add(SupervisorRefreshRequested(completer: completer));
+    return completer.future;
   }
 
   Future<void> _onLoad(
@@ -182,9 +215,9 @@ class SupervisorBloc extends Bloc<SupervisorEvent, SupervisorState> {
 
     // Best-effort: a Re-Trip fetch failure must not blank the trips list, so
     // keep whatever was already loaded rather than failing the whole state.
-    List<SupervisorRetripRequest> retrips;
+    List<TripRetripRequest> retrips;
     try {
-      retrips = await _repo.fetchRetripRequests();
+      retrips = await _retripRepo.fetchRequests(status: 'Pending');
     } catch (_) {
       retrips = state.retripRequests;
     }
@@ -197,6 +230,7 @@ class SupervisorBloc extends Bloc<SupervisorEvent, SupervisorState> {
       kpis: kpis,
       alerts: alerts,
       retripRequests: retrips,
+      updatedAt: DateTime.now(),
     ));
   }
 }

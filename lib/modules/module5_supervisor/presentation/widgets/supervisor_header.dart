@@ -275,8 +275,8 @@ class _SupervisorHeaderState extends State<SupervisorHeader> {
     final label = widget.zoneLabel.trim().isNotEmpty
         ? widget.zoneLabel
         : (widget.zoneCount > 0
-            ? '${widget.zoneCount} zone${widget.zoneCount == 1 ? '' : 's'} assigned'
-            : 'No zones assigned');
+            ? '${widget.zoneCount} area${widget.zoneCount == 1 ? '' : 's'} assigned'
+            : 'No area assigned');
     return Row(
       children: [
         const Icon(Icons.map_outlined, color: SupervisorTheme.accent, size: 14),

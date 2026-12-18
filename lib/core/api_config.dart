@@ -54,6 +54,30 @@ class ApiConfig {
 
   static const String vehicleBreakdowns =
       '${desktopBase}schedule-operations/vehicle-breakdowns/';
+
+  /// Driver-reported trip delays (puncture, traffic, minor repair) — a delay
+  /// does not stop the trip, unlike a breakdown.
+  static const String tripDelayReports =
+      '${desktopBase}schedule-operations/trip-delay-reports/';
+
+  static const String retripRequests =
+      '${desktopBase}schedule-operations/retrip-requests/';
+
+  // Today's household pickup status + "I'm home now" (citizen-scoped).
+  static const String citizenPickupToday =
+      '${desktopBase}citizen/my-pickup-today/';
+  static const String citizenPickupImHome =
+      '${desktopBase}citizen/my-pickup-today/im-home/';
+
+  // Supervisor "today's plans": generate trips / declare "no collection today".
+  static const String supervisorTodayPlanOptions =
+      '${desktopBase}schedule-operations/daily-trip-assignments/today-plan-options/';
+  static const String supervisorGenerateSelected =
+      '${desktopBase}schedule-operations/daily-trip-assignments/generate-selected/';
+  static const String supervisorNoCollection =
+      '${desktopBase}schedule-operations/daily-trip-assignments/no-collection/';
+  static const String supervisorRevokeNoCollection =
+      '${desktopBase}schedule-operations/daily-trip-assignments/revoke-no-collection/';
   static const String vehicleBreakdownAvailableStaff =
       '${desktopBase}schedule-operations/vehicle-breakdowns/available-staff/';
   static const String vehicleBreakdownAvailableVehicles =

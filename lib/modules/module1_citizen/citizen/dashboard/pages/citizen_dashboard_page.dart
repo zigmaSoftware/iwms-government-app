@@ -51,8 +51,13 @@ class _CitizenDashboardPageState extends State<CitizenDashboardPage>
     with TickerProviderStateMixin {
   late final BannerController _bannerController;
   late final TrackController _trackController;
+
+  /// The home summary card's own copy, always today's waste. Kept separate
+  /// so the period/date filters on the Track tab never change the home card.
+  late final TrackController _homeSummaryController;
   late final NotificationController _notificationController;
   late final HomeNavController _navController;
+  final ValueNotifier<int> _pickupRefresh = ValueNotifier<int>(0);
   late final GeofenceEvaluator _geofenceEvaluator;
   late final AuthRepository _authRepository;
   bool _wasVehicleInsideGeofence = false;
@@ -73,6 +78,8 @@ class _CitizenDashboardPageState extends State<CitizenDashboardPage>
       fallbackSlides: _fallbackSlides,
     );
     _trackController = TrackController(TrackService());
+    _homeSummaryController = TrackController(TrackService())
+      ..selectedPeriod = WastePeriod.daily;
     _notificationController = getIt<NotificationController>();
     _navController = HomeNavController();
     _geofenceEvaluator = const GeofenceEvaluator();
@@ -80,6 +87,7 @@ class _CitizenDashboardPageState extends State<CitizenDashboardPage>
 
     unawaited(_bannerController.initialize());
     unawaited(_trackController.refresh(force: true));
+    unawaited(_homeSummaryController.refresh(force: true));
     _loadUserId();
   }
 
@@ -91,10 +99,10 @@ class _CitizenDashboardPageState extends State<CitizenDashboardPage>
     });
     if (user?.userId != null && user!.userId.trim().isNotEmpty) {
       unawaited(_fetchCitizenAssignments(user.userId.trim()));
-      // Instant collection-status push notifications. Safe no-op until
-      // Firebase is configured — see push_notification_service.dart.
-      unawaited(PushNotificationService.instance.initAndRegister());
     }
+    // Instant collection-status push notifications. Safe no-op until
+    // Firebase is configured — see push_notification_service.dart.
+    unawaited(PushNotificationService.instance.initAndRegister());
   }
 
   Future<void> _fetchCitizenAssignments(String customerId) async {
@@ -142,8 +150,10 @@ class _CitizenDashboardPageState extends State<CitizenDashboardPage>
 
   @override
   void dispose() {
+    _pickupRefresh.dispose();
     _bannerController.dispose();
     _trackController.dispose();
+    _homeSummaryController.dispose();
     _navController.dispose();
     super.dispose();
   }
@@ -201,6 +211,15 @@ class _CitizenDashboardPageState extends State<CitizenDashboardPage>
             controller: _trackController,
             highlightColor: highlightColor,
             textColor: textColor,
+            surfaceColor: surfaceColor,
+            outlineColor: outlineColor,
+            isDarkMode: isDarkMode,
+            secondaryTextColor: secondaryTextColor,
+            pickupRefresh: _pickupRefresh,
+            onRefresh: () async {
+              _pickupRefresh.value++;
+              await _trackController.refresh(force: true);
+            },
             onPickDate: () async {
               final now = DateTime.now();
               final picked = await showDatePicker(
@@ -228,7 +247,7 @@ class _CitizenDashboardPageState extends State<CitizenDashboardPage>
         case BottomNavItem.home:
           return HomeTab(
             bannerController: _bannerController,
-            trackController: _trackController,
+            trackController: _homeSummaryController,
             notificationController: _notificationController,
             quickActions: quickActions,
             userName: normalizedName,
@@ -240,9 +259,17 @@ class _CitizenDashboardPageState extends State<CitizenDashboardPage>
             secondaryTextColor: secondaryTextColor,
             highlightColor: highlightColor,
             onStatsTap: () {
-              _trackController.setPeriod(WastePeriod.monthly);
+              _trackController.setPeriod(WastePeriod.daily);
               _navController.setItem(BottomNavItem.track);
               unawaited(_trackController.refresh(force: true));
+            },
+            pickupRefresh: _pickupRefresh,
+            onRefresh: () async {
+              _pickupRefresh.value++;
+              await Future.wait([
+                _homeSummaryController.refresh(force: true),
+                _bannerController.refresh(),
+              ]);
             },
           );
       }
@@ -359,6 +386,21 @@ class _CitizenDashboardPageState extends State<CitizenDashboardPage>
         label: localizations.quickActionRaiseGrievance,
         assetPath: 'assets/icons/raise_grievance.png',
         onTap: () => context.push(AppRoutePaths.citizenGrievanceChat),
+      ),
+      QuickAction(
+        label: 'Waste not collected',
+        assetPath: 'assets/icons/no_collection.png',
+        // One-tap missed-pickup report: opens the grievance chat straight on
+        // the Missed Pickup category with an editable pre-filled description.
+        onTap: () => context.push(
+          AppRoutePaths.citizenGrievanceChat,
+          extra: {
+            'categoryCode': 'MISSED_PICKUP',
+            'description':
+                'My household waste was not collected today. Please arrange '
+                    'a pickup.',
+          },
+        ),
       ),
       QuickAction(
         label: localizations.quickActionRateCollector,

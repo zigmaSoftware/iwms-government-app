@@ -11,7 +11,19 @@ import 'package:iwms_citizen_app/data/repositories/citizen_grievance_repository.
 /// Walks the citizen through category → sub-type → (location) → description,
 /// then raises a real ticket on the backend and shows the ticket number.
 class GrievanceChatScreen extends StatefulWidget {
-  const GrievanceChatScreen({super.key});
+  const GrievanceChatScreen({
+    super.key,
+    this.initialCategoryCode,
+    this.initialDescription,
+  });
+
+  /// When set (e.g. 'MISSED_PICKUP' from the "I was home" button), the chat
+  /// skips the menu and jumps straight to that category.
+  final String? initialCategoryCode;
+
+  /// Pre-filled into the input box when the chat asks for a description; the
+  /// citizen can edit it before sending.
+  final String? initialDescription;
 
   @override
   State<GrievanceChatScreen> createState() => _GrievanceChatScreenState();
@@ -78,7 +90,29 @@ class _GrievanceChatScreenState extends State<GrievanceChatScreen> {
     } catch (_) {
       _meta = const GrievanceMeta();
     }
+    final code = widget.initialCategoryCode;
+    final preset = code == null
+        ? null
+        : (_meta?.categories ?? const <GrievanceCategoryOption>[])
+            .where((c) => c.code == code)
+            .firstOrNull;
+    if (preset != null) {
+      _user('Raise a grievance');
+      _pickCategory(preset);
+      return;
+    }
     _showMenu();
+  }
+
+  /// Moves to the description prompt, pre-filling the box when the screen
+  /// was opened with [GrievanceChatScreen.initialDescription].
+  Future<void> _askDescription(String prompt) async {
+    _stage = _Stage.askDescription;
+    final preset = widget.initialDescription;
+    if (preset != null && preset.isNotEmpty && _input.text.isEmpty) {
+      _input.text = preset;
+    }
+    await _botTyping(prompt);
   }
 
   void _scrollToBottom() {
@@ -202,8 +236,8 @@ class _GrievanceChatScreenState extends State<GrievanceChatScreen> {
       _stage = _Stage.askLocation;
       await _botTyping('📍 Where is the issue? (area, street or landmark)');
     } else {
-      _stage = _Stage.askDescription;
-      await _botTyping('📝 Please describe the issue in a sentence or two.');
+      await _askDescription(
+          '📝 Please describe the issue in a sentence or two.');
     }
   }
 
@@ -260,8 +294,7 @@ class _GrievanceChatScreenState extends State<GrievanceChatScreen> {
     if (_stage == _Stage.askLocation) {
       _user(text);
       _location = text;
-      _stage = _Stage.askDescription;
-      _botTyping('Thanks. 📝 Now please describe the issue.');
+      _askDescription('Thanks. 📝 Now please describe the issue.');
     } else if (_stage == _Stage.askDescription) {
       _user(text);
       _submit(text);

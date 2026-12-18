@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:get_it/get_it.dart';
 
@@ -443,13 +445,37 @@ Future<String?> showEndTripReasonSheet(
   );
 }
 
-class _PendingRetripBanner extends StatelessWidget {
+class _PendingRetripBanner extends StatefulWidget {
   const _PendingRetripBanner({required this.retrip});
 
   final OperatorTripRetripRequest retrip;
 
   @override
+  State<_PendingRetripBanner> createState() => _PendingRetripBannerState();
+}
+
+class _PendingRetripBannerState extends State<_PendingRetripBanner> {
+  Timer? _timer;
+
+  @override
+  void initState() {
+    super.initState();
+    // Re-render so the "Expires in N min" countdown stays current.
+    _timer = Timer.periodic(const Duration(seconds: 30), (_) {
+      if (mounted) setState(() {});
+    });
+  }
+
+  @override
+  void dispose() {
+    _timer?.cancel();
+    super.dispose();
+  }
+
+  @override
   Widget build(BuildContext context) {
+    final retrip = widget.retrip;
+    final expiryLabel = retrip.expiryLabel();
     return Container(
       width: double.infinity,
       padding: const EdgeInsets.all(14),
@@ -475,12 +501,25 @@ class _PendingRetripBanner extends StatelessWidget {
                     color: CaptainTheme.strongText,
                   ),
                 ),
-                const SizedBox(height: 3),
-                Text(
-                  'Requested to end this trip with ${retrip.pendingTotal} stop(s) left. '
-                  'You can keep collecting while you wait.',
-                  style: TextStyle(fontSize: 12.5, color: CaptainTheme.mutedText, height: 1.35),
-                ),
+                if (expiryLabel.isNotEmpty) ...[
+                  const SizedBox(height: 6),
+                  Text(
+                    expiryLabel,
+                    style: TextStyle(
+                      color: retrip.remaining() == Duration.zero
+                          ? CaptainTheme.danger
+                          : CaptainTheme.gold,
+                      fontWeight: FontWeight.w800,
+                      fontSize: 12,
+                    ),
+                  ),
+                ],
+                // const SizedBox(height: 3),
+                // Text(
+                //   'Requested to end this trip with ${retrip.pendingTotal} stop(s) left. '
+                //   'You can keep collecting while you wait.',
+                //   style: TextStyle(fontSize: 12.5, color: CaptainTheme.mutedText, height: 1.35),
+                // ),
               ],
             ),
           ),

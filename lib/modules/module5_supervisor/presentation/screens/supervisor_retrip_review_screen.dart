@@ -1,9 +1,10 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 
-import 'package:iwms_citizen_app/core/di.dart';
 import 'package:iwms_citizen_app/core/ui/app_flash.dart';
-import 'package:iwms_citizen_app/modules/module5_supervisor/data/supervisor_models.dart';
-import 'package:iwms_citizen_app/modules/module5_supervisor/data/supervisor_repository.dart';
+import 'package:iwms_citizen_app/data/models/trip_retrip_models.dart';
+import 'package:iwms_citizen_app/data/repositories/trip_retrip_repository.dart';
 import 'package:iwms_citizen_app/modules/module5_supervisor/presentation/theme/supervisor_theme.dart';
 
 /// Open the review screen for the Re-Trip request named in a notification.
@@ -12,10 +13,11 @@ import 'package:iwms_citizen_app/modules/module5_supervisor/presentation/theme/s
 /// request has to be fetched before the screen can render. Returns true when a
 /// decision was recorded, so the caller can refresh.
 ///
-/// Handles the two "nothing to review" cases explicitly instead of silently
-/// doing nothing, which is what makes a tapped notification feel broken:
+/// Handles the "nothing to review" cases explicitly instead of silently doing
+/// nothing, which is what makes a tapped notification feel broken:
 ///   * the id is missing from the payload;
-///   * the request was already decided (often by another supervisor).
+///   * the request was already decided (often by another supervisor) or its
+///     decision window expired.
 Future<bool> openSupervisorRetripFromNotification(
   BuildContext context, {
   required String? retripRequestId,
@@ -25,60 +27,41 @@ Future<bool> openSupervisorRetripFromNotification(
     return false;
   }
 
-  // Fetch every status, not just Pending — an already-decided request must
-  // still resolve so we can explain that rather than showing nothing.
-  List<SupervisorRetripRequest> all;
+  TripRetripRequest request;
   try {
-    all = await getIt<SupervisorRepository>().fetchRetripRequests(status: '');
-  } on SupervisorException catch (e) {
+    request = await TripRetripRepository().fetchRequest(retripRequestId);
+  } on TripRetripException catch (e) {
     if (context.mounted) AppFlash.error(context, e.message);
     return false;
   }
   if (!context.mounted) return false;
 
-  SupervisorRetripRequest? match;
-  for (final r in all) {
-    if (r.uniqueId == retripRequestId) {
-      match = r;
-      break;
-    }
-  }
-  if (match == null) {
-    AppFlash.error(context, 'This request is no longer available.');
-    return false;
-  }
-  if (!match.isPending) {
+  if (!request.isPending) {
     AppFlash.info(
       context,
-      'This request was already ${match.status.toLowerCase()}.',
+      'This request was already ${request.status.toLowerCase()}.',
     );
     return false;
   }
 
-  final decided = await SupervisorRetripReviewScreen.push(context, match);
+  final decided = await SupervisorRetripReviewScreen.push(context, request);
   return decided == true;
 }
 
-/// Supervisor's decision screen for one Re-Trip request.
-///
-/// The whole point of this screen is the collection-type split:
-///   * household / bulk — every remaining household carries over, so there is
-///     nothing to choose. The list is shown read-only and the primary action
-///     is a straight "Assign new trip".
-///   * bin — the supervisor ticks which collection points carry over. Those
-///     daily-stop ids go back as `collection_point_ids`; anything unticked is
-///     dropped for the day.
-///
-/// Pops `true` when a decision was recorded, so the caller refreshes.
+/// Full-screen approve/reject decision flow for one Re-Trip request. Ported
+/// from the government app's identically-purposed
+/// `SupervisorRetripReviewScreen` (`module5_supervisor/presentation/screens/
+/// supervisor_retrip_review_screen.dart`) — a bin trip lets the supervisor
+/// tick which pending stops carry over to the continuation trip. Every
+/// pending stop starts selected; the supervisor unticks anything to drop.
 class SupervisorRetripReviewScreen extends StatefulWidget {
   const SupervisorRetripReviewScreen({super.key, required this.request});
 
-  final SupervisorRetripRequest request;
+  final TripRetripRequest request;
 
-  static Future<bool?> push(
-    BuildContext context,
-    SupervisorRetripRequest request,
-  ) {
+  /// Pushes the screen, returning `true` only when a decision (approve or
+  /// reject) was actually recorded — callers use this to trigger a refresh.
+  static Future<bool?> push(BuildContext context, TripRetripRequest request) {
     return Navigator.of(context).push<bool>(
       MaterialPageRoute(
         builder: (_) => SupervisorRetripReviewScreen(request: request),
@@ -93,56 +76,96 @@ class SupervisorRetripReviewScreen extends StatefulWidget {
 
 class _SupervisorRetripReviewScreenState
     extends State<SupervisorRetripReviewScreen> {
-  late final Set<String> _selected;
+  final TripRetripRepository _repo = TripRetripRepository();
+  late TripRetripRequest _detail;
+  final Set<String> _selected = <String>{};
   final _remarksController = TextEditingController();
   bool _busy = false;
+  bool _loading = true;
+  String? _loadError;
+  Timer? _deadlineTimer;
+  bool _expiryRefreshStarted = false;
 
-  SupervisorRetripRequest get _request => widget.request;
+  TripRetripRequest get _request => _detail;
 
   @override
   void initState() {
     super.initState();
-    // Default to carrying everything over — the common case is "the driver ran
-    // out of time", not "drop half of these".
-    _selected = {for (final stop in _request.liveStops) stop.uniqueId};
+    _detail = widget.request;
+    _selected.addAll(_detail.liveStops.map((s) => s.uniqueId));
+    _loadDetail();
+    _deadlineTimer = Timer.periodic(const Duration(seconds: 15), (_) {
+      if (!mounted) return;
+      setState(() {});
+      if (_request.isLocallyExpired && !_expiryRefreshStarted) {
+        _expiryRefreshStarted = true;
+        _loadDetail();
+      }
+    });
+  }
+
+  Future<void> _loadDetail() async {
+    setState(() {
+      _loading = true;
+      _loadError = null;
+    });
+    try {
+      final fresh = await _repo.fetchRequest(widget.request.uniqueId);
+      if (!mounted) return;
+      setState(() {
+        _detail = fresh;
+        _selected
+          ..clear()
+          ..addAll(fresh.liveStops.map((s) => s.uniqueId));
+        _loading = false;
+      });
+    } on TripRetripException catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _loadError = e.message;
+        _loading = false;
+      });
+    }
   }
 
   @override
   void dispose() {
+    _deadlineTimer?.cancel();
     _remarksController.dispose();
     super.dispose();
   }
 
   void _toggle(String id) {
     setState(() {
-      if (!_selected.remove(id)) _selected.add(id);
+      if (_selected.contains(id)) {
+        _selected.remove(id);
+      } else {
+        _selected.add(id);
+      }
     });
   }
 
-  void _setAll(bool value) {
+  void _setAll(bool all) {
     setState(() {
       _selected
         ..clear()
-        ..addAll(value ? _request.liveStops.map((s) => s.uniqueId) : const []);
+        ..addAll(all ? _request.liveStops.map((s) => s.uniqueId) : const []);
     });
   }
 
   Future<void> _approve() async {
-    if (_busy) return;
-    final isHousehold = _request.isHousehold;
+    if (_busy || !_request.isPending || _request.isLocallyExpired) return;
 
-    if (!isHousehold && _selected.isEmpty) {
+    if (_selected.isEmpty && _request.liveStops.isNotEmpty) {
       final confirmed = await _confirmDropAll();
       if (confirmed != true) return;
     }
 
     setState(() => _busy = true);
     try {
-      final newId = await getIt<SupervisorRepository>().approveRetripRequest(
+      final newId = await _repo.approve(
         _request.uniqueId,
-        // Households carry over wholesale — sending a list there would be
-        // interpreted as a bin-style selection.
-        collectionPointIds: isHousehold ? null : _selected.toList(),
+        collectionPointIds: _selected.toList(),
         remarks: _remarksController.text,
       );
       if (!mounted) return;
@@ -153,29 +176,34 @@ class _SupervisorRetripReviewScreenState
             : 'Re-Trip approved',
       );
       Navigator.of(context).pop(true);
-    } on SupervisorException catch (e) {
-      if (mounted) AppFlash.error(context, e.message);
+    } on TripRetripException catch (e) {
+      if (!mounted) return;
+      AppFlash.error(context, e.message);
+      // Typically a 409: the decision window expired or another supervisor
+      // already decided. Reload so the screen shows the real state.
+      unawaited(_loadDetail());
     } finally {
       if (mounted) setState(() => _busy = false);
     }
   }
 
   Future<void> _reject() async {
-    if (_busy) return;
+    if (_busy || !_request.isPending || _request.isLocallyExpired) return;
     final remarks = await _askRejectReason();
     if (remarks == null) return;
 
     setState(() => _busy = true);
     try {
-      await getIt<SupervisorRepository>().rejectRetripRequest(
-        _request.uniqueId,
-        remarks: remarks,
-      );
+      await _repo.reject(_request.uniqueId, remarks: remarks);
       if (!mounted) return;
       AppFlash.success(context, 'Request declined — driver notified');
       Navigator.of(context).pop(true);
-    } on SupervisorException catch (e) {
-      if (mounted) AppFlash.error(context, e.message);
+    } on TripRetripException catch (e) {
+      if (!mounted) return;
+      AppFlash.error(context, e.message);
+      // Typically a 409: the decision window expired or another supervisor
+      // already decided. Reload so the screen shows the real state.
+      unawaited(_loadDetail());
     } finally {
       if (mounted) setState(() => _busy = false);
     }
@@ -184,19 +212,23 @@ class _SupervisorRetripReviewScreenState
   Future<bool?> _confirmDropAll() {
     return showDialog<bool>(
       context: context,
-      builder: (ctx) => AlertDialog(
+      builder: (dialogContext) => AlertDialog(
         title: const Text('Carry nothing over?'),
         content: const Text(
-          'No collection points are selected, so the trip will be closed and '
-          'the remaining stops dropped for today. Continue?',
+          'No collection points are selected, so the trip will be closed '
+          'and the remaining stops dropped for today. Continue?',
         ),
         actions: [
           TextButton(
-            onPressed: () => Navigator.of(ctx).pop(false),
+            onPressed: () => Navigator.of(dialogContext).pop(false),
             child: const Text('Cancel'),
           ),
-          TextButton(
-            onPressed: () => Navigator.of(ctx).pop(true),
+          ElevatedButton(
+            onPressed: () => Navigator.of(dialogContext).pop(true),
+            style: ElevatedButton.styleFrom(
+              backgroundColor: SupervisorTheme.danger,
+              foregroundColor: Colors.white,
+            ),
             child: const Text('Close trip'),
           ),
         ],
@@ -208,39 +240,41 @@ class _SupervisorRetripReviewScreenState
     final controller = TextEditingController();
     return showDialog<String>(
       context: context,
-      builder: (ctx) => AlertDialog(
+      builder: (dialogContext) => AlertDialog(
         title: const Text('Decline request'),
         content: Column(
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             const Text(
-              'The trip stays In Progress and the driver is asked to continue '
-              'the remaining stops.',
-              style: TextStyle(fontSize: 13, color: SupervisorTheme.mutedText),
+              'The trip stays In Progress and the driver is asked to '
+              'continue the remaining stops.',
+              style:
+                  TextStyle(fontSize: 12.5, color: SupervisorTheme.mutedText),
             ),
             const SizedBox(height: 12),
             TextField(
               controller: controller,
               maxLines: 3,
-              decoration: const InputDecoration(
-                hintText: 'Message to the driver (optional)',
-                border: OutlineInputBorder(),
-                isDense: true,
+              style: SupervisorTheme.inputTextStyle,
+              decoration: SupervisorTheme.inputDecoration(
+                'Message to the driver (optional)',
               ),
             ),
           ],
         ),
         actions: [
           TextButton(
-            onPressed: () => Navigator.of(ctx).pop(),
+            onPressed: () => Navigator.of(dialogContext).pop(),
             child: const Text('Cancel'),
           ),
-          TextButton(
-            style: TextButton.styleFrom(
-              foregroundColor: SupervisorTheme.danger,
+          ElevatedButton(
+            onPressed: () =>
+                Navigator.of(dialogContext).pop(controller.text.trim()),
+            style: ElevatedButton.styleFrom(
+              backgroundColor: SupervisorTheme.danger,
+              foregroundColor: Colors.white,
             ),
-            onPressed: () => Navigator.of(ctx).pop(controller.text),
             child: const Text('Decline'),
           ),
         ],
@@ -250,86 +284,91 @@ class _SupervisorRetripReviewScreenState
 
   @override
   Widget build(BuildContext context) {
-    final isHousehold = _request.isHousehold;
-    final stops = _request.liveStops;
-
     return Scaffold(
       backgroundColor: SupervisorTheme.background,
       appBar: AppBar(
         backgroundColor: SupervisorTheme.primary,
         foregroundColor: Colors.white,
-        elevation: 0,
-        title: const Text('Re-Trip request'),
+        title: const Text('Review Re-Trip request'),
       ),
-      body: SafeArea(
-        child: Column(
-          children: [
-            Expanded(
-              child: ListView(
-                padding: const EdgeInsets.fromLTRB(16, 16, 16, 24),
+      body: Column(
+        children: [
+          Expanded(
+            child: SingleChildScrollView(
+              padding: const EdgeInsets.fromLTRB(16, 14, 16, 20),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   _summaryCard(),
                   const SizedBox(height: 14),
-                  _outcomeNotice(isHousehold, stops.length),
-                  const SizedBox(height: 14),
-                  _stopsHeader(isHousehold, stops.length),
-                  const SizedBox(height: 8),
-                  if (stops.isEmpty)
-                    _emptyStops()
-                  else
-                    _stopsList(isHousehold, stops),
-                  const SizedBox(height: 16),
-                  _remarksField(),
+                  if (_loading) ...[
+                    const SizedBox(height: 80),
+                    const Center(child: CircularProgressIndicator()),
+                    const SizedBox(height: 80),
+                  ] else if (_loadError != null) ...[
+                    _loadErrorCard(),
+                  ] else ...[
+                    _outcomeNotice(),
+                    const SizedBox(height: 16),
+                    _stopsHeader(),
+                    const SizedBox(height: 6),
+                    _stopsList(),
+                    const SizedBox(height: 16),
+                    _remarksField(),
+                  ],
                 ],
               ),
             ),
-            _actionBar(isHousehold),
-          ],
-        ),
+          ),
+          _actionBar(),
+        ],
       ),
     );
   }
 
   Widget _summaryCard() {
-    final rows = <List<String>>[
-      ['Trip', _request.assignmentUniqueId],
-      ['Area', _request.areaName.isNotEmpty ? _request.areaName : '—'],
-      if (_request.vehicleNo.isNotEmpty) ['Vehicle', _request.vehicleNo],
-      if (_request.requestedByName.isNotEmpty)
-        ['Requested by', _request.requestedByName],
-      if (_request.tripDate.isNotEmpty) ['Trip date', _request.tripDate],
+    final r = _request;
+    final rows = <MapEntry<String, String>>[
+      MapEntry('Trip', r.assignmentUniqueId),
+      MapEntry('Area', r.areaName.isEmpty ? '—' : r.areaName),
+      if (r.vehicleNo.isNotEmpty) MapEntry('Vehicle', r.vehicleNo),
+      if (r.requestedByName.isNotEmpty)
+        MapEntry('Requested by', r.requestedByName),
+      if (r.tripDate.isNotEmpty) MapEntry('Trip date', r.tripDate),
+      if (r.expiryLabel().isNotEmpty)
+        MapEntry('Decision window', r.expiryLabel()),
     ];
 
     return Container(
       padding: const EdgeInsets.all(14),
       decoration: BoxDecoration(
         color: SupervisorTheme.surface,
-        borderRadius: SupervisorTheme.cardRadius,
-        border: Border.all(color: SupervisorTheme.hairline.withValues(alpha: 0.5)),
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(color: SupervisorTheme.hairline),
+        boxShadow: SupervisorTheme.softShadow,
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          for (final row in rows)
+          for (final row in rows) ...[
             Padding(
-              padding: const EdgeInsets.only(bottom: 7),
+              padding: const EdgeInsets.symmetric(vertical: 3),
               child: Row(
-                crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   SizedBox(
-                    width: 104,
+                    width: 96,
                     child: Text(
-                      row[0],
+                      row.key,
                       style: const TextStyle(
                         fontSize: 12.5,
-                        color: SupervisorTheme.mutedText,
                         fontWeight: FontWeight.w600,
+                        color: SupervisorTheme.mutedText,
                       ),
                     ),
                   ),
                   Expanded(
                     child: Text(
-                      row[1],
+                      row.value,
                       style: const TextStyle(
                         fontSize: 13,
                         fontWeight: FontWeight.w700,
@@ -340,17 +379,16 @@ class _SupervisorRetripReviewScreenState
                 ],
               ),
             ),
-          if (_request.reason.isNotEmpty) ...[
-            const SizedBox(height: 2),
+          ],
+          if (r.reason.isNotEmpty) ...[
+            const SizedBox(height: 10),
             Container(
-              width: double.infinity,
-              padding: const EdgeInsets.all(11),
+              padding: const EdgeInsets.all(10),
               decoration: BoxDecoration(
-                color: SupervisorTheme.warning.withValues(alpha: 0.10),
-                borderRadius: BorderRadius.circular(11),
+                color: SupervisorTheme.warning.withValues(alpha: 0.1),
+                borderRadius: BorderRadius.circular(10),
                 border: Border.all(
-                  color: SupervisorTheme.warning.withValues(alpha: 0.3),
-                ),
+                    color: SupervisorTheme.warning.withValues(alpha: 0.3)),
               ),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
@@ -361,16 +399,16 @@ class _SupervisorRetripReviewScreenState
                       fontSize: 11,
                       fontWeight: FontWeight.w800,
                       color: SupervisorTheme.warning,
-                      letterSpacing: 0.3,
                     ),
                   ),
                   const SizedBox(height: 4),
                   Text(
-                    _request.reason,
+                    r.reason,
                     style: const TextStyle(
-                      fontSize: 13,
-                      height: 1.4,
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.w600,
                       color: SupervisorTheme.strongText,
+                      height: 1.3,
                     ),
                   ),
                 ],
@@ -382,35 +420,55 @@ class _SupervisorRetripReviewScreenState
     );
   }
 
-  /// Says plainly what pressing the primary button will do — the two collection
-  /// types behave differently and the supervisor must not have to guess.
-  Widget _outcomeNotice(bool isHousehold, int stopCount) {
-    final carried = isHousehold ? stopCount : _selected.length;
-    final text = isHousehold
-        ? 'All $stopCount remaining household(s) will move to a new trip on the '
-            'same trip plan. This trip will be closed with its actual end time.'
-        : '$carried of $stopCount collection point(s) will move to a new trip. '
-            'Unticked stops are dropped for today, and this trip is closed.';
-
+  Widget _outcomeNotice() {
+    final r = _request;
+    if (!r.isPending || r.isLocallyExpired) {
+      final expired = r.isExpired || r.isLocallyExpired;
+      return Container(
+        width: double.infinity,
+        padding: const EdgeInsets.all(12),
+        decoration: BoxDecoration(
+          color: (expired ? SupervisorTheme.danger : SupervisorTheme.mutedText)
+              .withValues(alpha: 0.08),
+          borderRadius: BorderRadius.circular(12),
+        ),
+        child: Text(
+          expired
+              ? 'This request expired without a decision. The original trip remains open.'
+              : 'This request has already been ${r.status.toLowerCase()}.',
+          style: const TextStyle(
+            fontSize: 12.5,
+            fontWeight: FontWeight.w700,
+            color: SupervisorTheme.strongText,
+          ),
+        ),
+      );
+    }
+    final total = r.liveStops.length;
+    final noun = r.isHousehold ? 'household(s)' : 'collection point(s)';
+    final message = '${_selected.length} of $total $noun will move to a '
+        'new trip. Unticked stops are dropped for today, and this trip '
+        'is closed.';
     return Container(
       padding: const EdgeInsets.all(12),
       decoration: BoxDecoration(
-        color: SupervisorTheme.accentSoft,
+        color: SupervisorTheme.accent.withValues(alpha: 0.08),
         borderRadius: BorderRadius.circular(12),
-        border: Border.all(color: SupervisorTheme.accent.withValues(alpha: 0.28)),
       ),
       child: Row(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          const Icon(Icons.info_rounded, size: 17, color: SupervisorTheme.accent),
-          const SizedBox(width: 9),
+          Icon(Icons.info_outline_rounded,
+              size: 16, color: SupervisorTheme.accent),
+          const SizedBox(width: 8),
           Expanded(
             child: Text(
-              text,
+              message,
               style: const TextStyle(
-                fontSize: 12.5,
-                height: 1.4,
+                fontSize: 12,
+                fontWeight: FontWeight.w600,
                 color: SupervisorTheme.strongText,
+                height: 1.35,
               ),
             ),
           ),
@@ -419,58 +477,60 @@ class _SupervisorRetripReviewScreenState
     );
   }
 
-  Widget _stopsHeader(bool isHousehold, int total) {
+  Widget _stopsHeader() {
+    final r = _request;
+    final total = r.liveStops.length;
+    final title =
+        r.isHousehold ? 'Select households' : 'Select collection points';
     return Row(
       children: [
         Expanded(
           child: Text(
-            isHousehold
-                ? 'Remaining households ($total)'
-                : 'Select collection points (${_selected.length}/$total)',
+            '$title (${_selected.length}/$total)',
             style: const TextStyle(
-              fontSize: 14.5,
+              fontSize: 13,
               fontWeight: FontWeight.w800,
               color: SupervisorTheme.strongText,
             ),
           ),
         ),
-        // Bulk toggles only make sense where there is a choice to make.
-        if (!isHousehold && total > 0)
+        if (total > 0)
           TextButton(
-            onPressed: _busy
-                ? null
-                : () => _setAll(_selected.length != total),
-            child: Text(
-              _selected.length == total ? 'Clear all' : 'Select all',
-              style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w700),
-            ),
+            onPressed: _busy ? null : () => _setAll(_selected.length != total),
+            child: Text(_selected.length == total ? 'Clear all' : 'Select all'),
           ),
       ],
     );
   }
 
+  Widget _stopsList() {
+    final stops = _request.liveStops;
+    if (stops.isEmpty) return _emptyStops();
+    return Column(
+      children: [for (final stop in stops) _stopRow(stop)],
+    );
+  }
+
   Widget _emptyStops() {
     return Container(
-      padding: const EdgeInsets.all(16),
-      decoration: BoxDecoration(
-        color: SupervisorTheme.surface,
-        borderRadius: BorderRadius.circular(12),
-        border: Border.all(color: SupervisorTheme.hairline.withValues(alpha: 0.5)),
-      ),
-      child: const Row(
+      padding: const EdgeInsets.symmetric(vertical: 22),
+      alignment: Alignment.center,
+      child: Column(
         children: [
           Icon(Icons.check_circle_rounded,
-              size: 18, color: SupervisorTheme.success),
-          SizedBox(width: 9),
-          Expanded(
+              size: 36, color: SupervisorTheme.success),
+          const SizedBox(height: 10),
+          const Padding(
+            padding: EdgeInsets.symmetric(horizontal: 24),
             child: Text(
               'Nothing is outstanding any more — the crew resolved the '
               'remaining stops after raising this request. Approving will '
               'simply close the trip.',
+              textAlign: TextAlign.center,
               style: TextStyle(
                 fontSize: 12.5,
-                height: 1.4,
                 color: SupervisorTheme.mutedText,
+                height: 1.4,
               ),
             ),
           ),
@@ -479,90 +539,41 @@ class _SupervisorRetripReviewScreenState
     );
   }
 
-  Widget _stopsList(bool isHousehold, List<SupervisorRetripStop> stops) {
-    return Container(
-      decoration: BoxDecoration(
-        color: SupervisorTheme.surface,
-        borderRadius: BorderRadius.circular(12),
-        border: Border.all(color: SupervisorTheme.hairline.withValues(alpha: 0.5)),
-      ),
-      child: Column(
-        children: [
-          for (var i = 0; i < stops.length; i++) ...[
-            if (i > 0)
-              Divider(
-                height: 1,
-                thickness: 1,
-                color: SupervisorTheme.hairline.withValues(alpha: 0.3),
-              ),
-            _stopRow(isHousehold, stops[i]),
-          ],
-        ],
-      ),
-    );
-  }
-
-  Widget _stopRow(bool isHousehold, SupervisorRetripStop stop) {
+  Widget _stopRow(RetripPendingStop stop) {
+    final isHousehold = _request.isHousehold;
+    final statusLabel = stop.status.isNotEmpty ? stop.status : 'Pending';
     final selected = _selected.contains(stop.uniqueId);
-
-    final title = Text(
-      stop.name,
-      maxLines: 1,
-      overflow: TextOverflow.ellipsis,
-      style: const TextStyle(
-        fontSize: 13.5,
-        fontWeight: FontWeight.w700,
-        color: SupervisorTheme.strongText,
-      ),
-    );
-    final subtitle = Text(
-      stop.status.isNotEmpty ? stop.status : 'Pending',
-      style: const TextStyle(
-        fontSize: 11.5,
-        color: SupervisorTheme.mutedText,
-        fontWeight: FontWeight.w600,
-      ),
-    );
-
-    // Households have no choice to make, so render them as a plain read-only
-    // list rather than a disabled checkbox (which reads as "blocked").
-    if (isHousehold) {
-      return Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
-        child: Row(
-          children: [
-            const Icon(Icons.home_rounded,
-                size: 17, color: SupervisorTheme.mutedText),
-            const SizedBox(width: 10),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [title, const SizedBox(height: 2), subtitle],
-              ),
-            ),
-          ],
-        ),
-      );
-    }
-
     return InkWell(
       onTap: _busy ? null : () => _toggle(stop.uniqueId),
       child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+        padding: const EdgeInsets.symmetric(vertical: 2),
         child: Row(
           children: [
             Checkbox(
               value: selected,
-              onChanged: _busy ? null : (_) => _toggle(stop.uniqueId),
               activeColor: SupervisorTheme.accent,
+              onChanged: _busy ? null : (_) => _toggle(stop.uniqueId),
             ),
+            if (isHousehold) ...[
+              const Icon(Icons.home_outlined,
+                  size: 16, color: SupervisorTheme.mutedText),
+              const SizedBox(width: 8),
+            ],
             Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [title, const SizedBox(height: 2), subtitle],
+              child: Text(
+                stop.name,
+                style: const TextStyle(
+                  fontSize: 13,
+                  fontWeight: FontWeight.w600,
+                  color: SupervisorTheme.strongText,
+                ),
               ),
             ),
-            const SizedBox(width: 8),
+            Text(
+              statusLabel,
+              style: const TextStyle(
+                  fontSize: 11.5, color: SupervisorTheme.mutedText),
+            ),
           ],
         ),
       ),
@@ -574,34 +585,38 @@ class _SupervisorRetripReviewScreenState
       controller: _remarksController,
       maxLines: 2,
       enabled: !_busy,
-      decoration: InputDecoration(
-        labelText: 'Remarks (optional)',
+      style: SupervisorTheme.inputTextStyle,
+      decoration: SupervisorTheme.inputDecoration(
+        'Remarks (optional)',
         hintText: 'Note for the record…',
-        filled: true,
-        fillColor: SupervisorTheme.surface,
-        border: OutlineInputBorder(
-          borderRadius: BorderRadius.circular(12),
-        ),
-        isDense: true,
       ),
     );
   }
 
-  Widget _actionBar(bool isHousehold) {
+  Widget _actionBar() {
+    final canDecide = _request.isPending && !_request.isLocallyExpired;
+    if (!canDecide) {
+      return Container(
+        width: double.infinity,
+        padding: EdgeInsets.fromLTRB(
+            16, 12, 16, 12 + MediaQuery.viewPaddingOf(context).bottom),
+        decoration: BoxDecoration(
+          color: SupervisorTheme.surface,
+          border: Border(top: BorderSide(color: SupervisorTheme.hairline)),
+        ),
+        child: ElevatedButton.icon(
+          onPressed: _loading ? null : _loadDetail,
+          icon: const Icon(Icons.refresh_rounded),
+          label: const Text('Refresh status'),
+        ),
+      );
+    }
     return Container(
       padding: EdgeInsets.fromLTRB(
-        16,
-        12,
-        16,
-        12 + MediaQuery.viewPaddingOf(context).bottom * 0.2,
-      ),
+          16, 12, 16, 12 + MediaQuery.viewPaddingOf(context).bottom),
       decoration: BoxDecoration(
         color: SupervisorTheme.surface,
-        border: Border(
-          top: BorderSide(
-            color: SupervisorTheme.hairline.withValues(alpha: 0.5),
-          ),
-        ),
+        border: Border(top: BorderSide(color: SupervisorTheme.hairline)),
       ),
       child: Row(
         children: [
@@ -610,16 +625,11 @@ class _SupervisorRetripReviewScreenState
               onPressed: _busy ? null : _reject,
               style: OutlinedButton.styleFrom(
                 foregroundColor: SupervisorTheme.danger,
-                side: const BorderSide(color: SupervisorTheme.danger),
+                side: BorderSide(
+                    color: SupervisorTheme.danger.withValues(alpha: 0.4)),
                 padding: const EdgeInsets.symmetric(vertical: 14),
-                shape: RoundedRectangleBorder(
-                  borderRadius: BorderRadius.circular(12),
-                ),
               ),
-              child: const Text(
-                'Decline',
-                style: TextStyle(fontWeight: FontWeight.w800),
-              ),
+              child: const Text('Decline'),
             ),
           ),
           const SizedBox(width: 12),
@@ -630,31 +640,56 @@ class _SupervisorRetripReviewScreenState
               style: ElevatedButton.styleFrom(
                 backgroundColor: SupervisorTheme.accent,
                 foregroundColor: Colors.white,
-                disabledBackgroundColor:
-                    SupervisorTheme.accent.withValues(alpha: 0.5),
                 padding: const EdgeInsets.symmetric(vertical: 14),
-                elevation: 0,
-                shape: RoundedRectangleBorder(
-                  borderRadius: BorderRadius.circular(12),
-                ),
               ),
               child: _busy
                   ? const SizedBox(
-                      width: 19,
-                      height: 19,
+                      width: 18,
+                      height: 18,
                       child: CircularProgressIndicator(
-                        strokeWidth: 2.2,
-                        valueColor: AlwaysStoppedAnimation(Colors.white),
-                      ),
+                          strokeWidth: 2, color: Colors.white),
                     )
-                  : Text(
-                      isHousehold ? 'Assign new trip' : 'Re-Trip',
-                      style: const TextStyle(
-                        fontSize: 15,
-                        fontWeight: FontWeight.w800,
-                      ),
-                    ),
+                  : const Text('Re-Trip'),
             ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _loadErrorCard() {
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color: SupervisorTheme.danger.withValues(alpha: 0.08),
+        borderRadius: BorderRadius.circular(12),
+        border:
+            Border.all(color: SupervisorTheme.danger.withValues(alpha: 0.25)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const Text(
+            'Could not load remaining stops',
+            style: TextStyle(
+              fontSize: 13,
+              fontWeight: FontWeight.w800,
+              color: SupervisorTheme.strongText,
+            ),
+          ),
+          const SizedBox(height: 6),
+          Text(
+            _loadError ?? 'Try again.',
+            style: const TextStyle(
+              fontSize: 12,
+              color: SupervisorTheme.mutedText,
+            ),
+          ),
+          const SizedBox(height: 10),
+          OutlinedButton(
+            onPressed: _busy ? null : _loadDetail,
+            child: const Text('Retry'),
           ),
         ],
       ),
